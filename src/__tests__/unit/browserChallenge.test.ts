@@ -183,7 +183,9 @@ describe('browser-lane challenge clearance', () => {
     const seen = await awaitChallengeClearance(page, makeResponse({ 'cf-mitigated': 'challenge' }), 'https://www.suruga-ya.jp/product/detail/100000950', { timeoutMs: 5000, pollMs: 50 });
 
     expect(seen).toBe(true);
-    expect(jest.mocked(page.cookies).mock.calls.length).toBe(1); // no needless poll
+    // No needless poll: one settle check, plus the diagnostic line's before/after reads (U1).
+    expect(jest.mocked(page.cookies).mock.calls.length).toBe(3);
+    expect(jest.mocked(page.title).mock.calls.length).toBe(1);
   });
 
   it('never reads cookies for a page that was never challenged', async () => {

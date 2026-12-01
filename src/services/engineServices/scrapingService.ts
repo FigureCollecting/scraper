@@ -24,11 +24,14 @@ import { getCfCookieStore, type CfCookieSource } from '../cookieJar.js';
 import { applyEgressTimezone } from '../browserTimezone.js';
 import { processHostClockPacer, type PageRequestPacer } from '../hostClockSend.js';
 import type { HostClockCaller } from '../hostClock.js';
+import { getChallengeCooldown, type ChallengeCooldown } from '../challengeCooldown.js';
 import {
   ChallengeLaneUnavailableError,
   awaitChallengeClearance,
   awaitChallengeClearanceOutcome,
+  awaitChallengeClearanceWait,
   type ChallengeOutcome,
+  type ChallengeWait,
   challengeHost,
   isChallengeGated,
   type ChallengeAwarePage,
@@ -302,7 +305,7 @@ export async function browserFetchBody(
     // CHALLENGE: `domcontentloaded` fires on the Cloudflare interstitial too. Wait (bounded) for the
     // clean-headful browser to clear it, so the body below is the store's document and not "Just a
     // moment" — and so the host is marked gated, moving its later fetches onto the gated browser.
-    recordChallengeOutcome(page, await awaitChallengeClearanceOutcome(challengeAwarePage(page), response, url));
+    recordChallengeOutcome(page, await awaitChallengeClearanceWait(challengeAwarePage(page), response, url));
     // READINESS: a client-rendered storefront has only its app shell at domcontentloaded — wait for
     // the declared selector / network idle before reading the body. Undeclared ⇒ no wait.
     await applyWaitFor(page, url, options.waitFor);
@@ -336,22 +339,22 @@ function isNavigationFailure(err: unknown): boolean {
  * that wraps them: it hands them a page and gets a result back, with no room in the signature for
  * "and by the way, the challenge never cleared". This is that channel.
  */
-const challengeOutcomes = new WeakMap<object, ChallengeOutcome>();
+const challengeOutcomes = new WeakMap<object, ChallengeWait>();
 
-/** Record how this page's challenge wait ended. */
-function recordChallengeOutcome(page: object, outcome: ChallengeOutcome): void {
-  challengeOutcomes.set(page, outcome);
+/** Record how this page's challenge wait ended, and whether a clearance was issued during it. */
+function recordChallengeOutcome(page: object, wait: ChallengeWait): void {
+  challengeOutcomes.set(page, wait);
 }
 
 /**
- * Read and clear this page's recorded outcome. Cleared on read so a page that is reused for a second
- * navigation cannot answer with the first one's verdict; an unrecorded page reads as `'none'`, which
- * is the honest answer for a fetch that never reached a challenge wait.
+ * Read and clear this page's recorded wait. Cleared on read so a page that is reused for a second
+ * navigation cannot answer with the first one's verdict; an unrecorded page reads as `'none'` with no
+ * clearance evidence, which is the honest answer for a fetch that never reached a challenge wait.
  */
-function takeChallengeOutcome(page: object): ChallengeOutcome {
-  const outcome = challengeOutcomes.get(page) ?? 'none';
+function takeChallengeOutcome(page: object): ChallengeWait {
+  const wait = challengeOutcomes.get(page) ?? { outcome: 'none', clearanceIssued: false };
   challengeOutcomes.delete(page);
-  return outcome;
+  return wait;
 }
 
 /**
@@ -464,7 +467,7 @@ async function navigateAndCapture(
     response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: resolveNavTimeout(options.navTimeoutMs) });
 
     // CHALLENGE: wait out a Cloudflare interstitial before either lane is read (see browserChallenge).
-    recordChallengeOutcome(page, await awaitChallengeClearanceOutcome(challengeAwarePage(page), response, url));
+    recordChallengeOutcome(page, await awaitChallengeClearanceWait(challengeAwarePage(page), response, url));
 
     // READINESS (SearchFetch.waitFor): wait for the client-rendered product before the DOM lane is
     // read, so a PWA storefront captures the product page rather than its 8 KB app shell. This sits
@@ -554,6 +557,19 @@ export interface ScrapingServiceOptions {
   clockCaller?: HostClockCaller;
   /** The pacer those requests pass (defaults to the process clock's). */
   pacer?: PageRequestPacer;
+  /**
+   * The per-host challenge cooldown register the gated lane's own extra requests (the relaunch proof,
+   * the evidence-gated re-navigation) must obey (defaults to the process register, resolved per use).
+   */
+  cooldown?: ChallengeCooldown;
+}
+
+/** Raised inside a send block when the host's cooldown opened while the request waited for its floor. */
+class CooldownVeto extends Error {
+  constructor(host: string) {
+    super(`request to ${sanitizeForLog(host)} vetoed: its challenge cooldown opened while it waited`);
+    this.name = 'CooldownVeto';
+  }
 }
 
 export function createScrapingService(
@@ -564,6 +580,7 @@ export function createScrapingService(
   const store = (): CfCookieSource => options.cookieStore ?? getCfCookieStore();
   const pacer = options.pacer ?? processHostClockPacer();
   const clockCaller = options.clockCaller;
+  const hostCooling = (host: string): boolean => (options.cooldown ?? getChallengeCooldown()).isOpen(host);
 
   /**
    * THE PLUGIN ROUTES ON THE CLOCK (QB-U30b): every page-level request `page` makes from now on passes
@@ -617,6 +634,25 @@ export function createScrapingService(
     if (primed && targetUrl) return pacer.send(targetUrl, 'sessionPrime', () => fn(page));
     return fn(page);
   }
+
+  /**
+   * The evidence-gated re-navigation's send. The caller clocked ONE request when it invoked this
+   * service, so this extra one passes the host clock on its own as 'sessionPrime' (as every later
+   * request of a call does), spaced at the host floor from the first. It is vetoed inside its send
+   * block if the host's cooldown opened while it waited. In the plugin service every page-level
+   * request is already clocked at the request, so the veto is asked once, just before navigating.
+   */
+  async function renavigate<T>(page: Page, fn: (page: Page) => Promise<T>, host: string, targetUrl: string | undefined): Promise<T> {
+    const unlessCooling = async (): Promise<T> => {
+      if (hostCooling(host)) throw new CooldownVeto(host);
+      return fn(page);
+    };
+    if (clockCaller) {
+      await clockPageRequests(page, clockCaller, targetUrl);
+      return unlessCooling();
+    }
+    return pacer.send(targetUrl ?? `https://${host}/`, 'sessionPrime', unlessCooling);
+  }
   /** Page setup shared by both lifecycles: egress timezone first, then the caller's overrides. */
   async function preparePage(page: Page, options: EnginePageOptions): Promise<void> {
     // TIMEZONE, optional and cosmetic: what actually decides a challenge is the PROCESS zone (the
@@ -655,32 +691,46 @@ export function createScrapingService(
     let entry: GatedBrowserEntry | undefined;
     try {
       entry = await BrowserPool.getGatedBrowser(egress, options.proxyServer, gatedBrowserProof(options));
-      // A fresh instance holds no clearance for any host, so the FIRST navigation for a host is the
-      // one that has to earn one inline — and an interstitial that outlasts the clearance budget on
-      // THAT navigation is the measured production defect (2026-09-11 00:39:41): the lane reports a
-      // challenge page, the queue opens a 30-minute host cooldown, and every queued item for the
-      // host is dropped, while the clearance lands moments later and the same instance serves the
-      // host for the rest of its life. So the first navigation gets ONE retry before that verdict
-      // stands. It is bounded to once per (instance, host) — at most one extra request per host per
-      // browser lifetime — so a store that is genuinely hard-blocking is not hammered.
+      // THE EVIDENCE-GATED RE-NAVIGATION (browser lane U1, replacing the September first-navigation
+      // retry). An interstitial that outlasts the clearance budget is often one Cloudflare has
+      // already passed: the clearance lands, the page does not reload, and an immediate second
+      // navigation clears in seconds (measured 11-29: 2 of 2). So a visit whose challenge ended
+      // `unresolved` gets ONE more navigation — but only on POSITIVE evidence, a `cf_clearance` for
+      // this host that appeared or was re-issued during the wait. With no evidence (a hard block, a
+      // challenge that never solved) the verdict stands and the caller opens its cooldown exactly as
+      // before. The re-navigation passes the host clock at the floor, is refused while the host's
+      // cooldown is open, and never stacks: a visit sends at most one extra request.
       const firstOnInstance = !entry.navigatedHosts.has(host);
       try {
         const attempt = await runGatedAttempt(fn, options, entry, host, egress);
-        if (!firstOnInstance || attempt.outcome !== 'unresolved') return attempt.value;
+        if (attempt.outcome !== 'unresolved' || !attempt.clearanceIssued) return attempt.value;
+        if (hostCooling(host)) {
+          // eslint-disable-next-line no-console
+          // lgtm[js/log-injection] — host is caller-influenced; sanitize before logging
+          console.warn(`[GATED] ${sanitizeForLog(host)} is cooling — no re-navigation after its clearance was issued`);
+          return attempt.value;
+        }
 
-        const retry = await runGatedAttempt(fn, options, entry, host, egress);
+        let retry: { value: T; outcome: ChallengeOutcome };
+        try {
+          retry = await runGatedAttempt(fn, options, entry, host, egress, true);
+        } catch (err) {
+          if (!(err instanceof CooldownVeto)) throw err;
+          // eslint-disable-next-line no-console
+          console.warn(`[GATED] ${err.message} — the first capture stands`);
+          return attempt.value;
+        }
         const recovered = retry.outcome !== 'unresolved';
         BrowserPool.recordGatedFirstNavigationRetry(egress, recovered);
         // eslint-disable-next-line no-console
         // lgtm[js/log-injection] — host is caller-influenced; sanitize before logging
         console.warn(
-          `[GATED] first navigation for ${sanitizeForLog(host)} on the fresh ${egress} browser did not clear — ` +
-          `retried once, ${recovered ? 'cleared' : 'still challenged'}`,
+          `[GATED] ${sanitizeForLog(host)} on the ${egress} browser: cf_clearance was issued during an unresolved wait ` +
+          `(first navigation on this browser: ${firstOnInstance ? 'yes' : 'no'}) — re-navigated once, ` +
+          `${recovered ? 'cleared' : 'still challenged'}`,
         );
         return retry.value;
       } finally {
-        // Recorded whichever way it went: the grace is a ONE-SHOT per (instance, host), not a
-        // standing licence to double every failing fetch.
         entry.navigatedHosts.add(host);
       }
     } finally {
@@ -699,27 +749,33 @@ export function createScrapingService(
     entry: GatedBrowserEntry,
     host: string,
     egress: EgressKind,
-  ): Promise<{ value: T; outcome: ChallengeOutcome }> {
+    renavigation = false,
+  ): Promise<{ value: T } & ChallengeWait> {
     let page: Page | undefined;
     try {
       page = await BrowserPool.openGatedPage(entry);
       await preparePage(page, options);
       // SESSION PRIME on a cold profile: anitoys' search results 404 without a same-session homepage
       // visit, so the origin root is navigated once per (browser instance, host), before the target.
-      const primeUrl = options.primeUrl && !entry.primedHosts.has(host) ? options.primeUrl : undefined;
+      // Never on a re-navigation: that is the visit's ONE extra request, and it goes to the target.
+      const primeUrl = !renavigation && options.primeUrl && !entry.primedHosts.has(host) ? options.primeUrl : undefined;
       if (primeUrl) {
         const tab = page;
+        const prime: { outcome: ChallengeOutcome } = { outcome: 'none' };
         await primeNavigation(primeUrl, async () => {
           const primed = await tab.goto(primeUrl, { waitUntil: 'domcontentloaded', timeout: resolveNavTimeout(options.navTimeoutMs) });
           // The PRIME is the navigation that meets the challenge — `domcontentloaded` fires on the
           // interstitial, and navigating to the target without waiting CANCELS the challenge script:
           // the homepage never loads and the cookie the prime exists for is never set.
-          await awaitChallengeClearance(challengeAwarePage(tab), primed, primeUrl);
+          prime.outcome = await awaitChallengeClearanceOutcome(challengeAwarePage(tab), primed, primeUrl);
           return primed;
         });
+        // PRIMED ONLY WHEN IT CLEARED (or met no challenge). An `unresolved` prime never loaded the
+        // homepage, so the host is not primed: its next visit primes again, and a relaunch does not
+        // spend a proof on a host this browser never actually primed.
         // Keyed by the URL that primed it, because a RELAUNCH must re-prove this host on the
         // replacement browser and has no other way to learn where to navigate.
-        entry.primedHosts.set(host, primeUrl);
+        if (prime.outcome !== 'unresolved') entry.primedHosts.set(host, primeUrl);
       }
       // ONE line per gated fetch — the lane is invisible from outside the pod otherwise, and its
       // failure mode (a fetch quietly taking the per-request context instead) looks identical to a
@@ -731,11 +787,13 @@ export function createScrapingService(
         `[GATED] ${egress} tab for ${sanitizeForLog(host)} ` +
         `(primed=${entry.primedHosts.has(host)}, tabs=${entry.pagesOpen})`,
       );
-      const value = await fetchAfter(page, fn, primeUrl !== undefined, options.targetUrl);
+      const value = renavigation
+        ? await renavigate(page, fn, host, options.targetUrl)
+        : await fetchAfter(page, fn, primeUrl !== undefined, options.targetUrl);
       // A navigation that returned — even one holding an interstitial — proves the browser is not
       // wedged, which is the only thing the failure streak is watching for.
       BrowserPool.recordGatedNavigation(egress, true);
-      return { value, outcome: takeChallengeOutcome(page) };
+      return { value, ...takeChallengeOutcome(page) };
     } catch (err) {
       // ONLY navigation failures count. A ruleset that threw on a page the browser fetched perfectly
       // well says nothing about the browser, and recycling a good session over it would be the timer
@@ -760,23 +818,29 @@ export function createScrapingService(
    * it does not know how to tell a cleared challenge from an interstitial.
    */
   function gatedBrowserProof(options: EnginePageOptions): GatedBrowserProof {
-    return async (browser, _host, primeUrl) => {
+    const prove = async (browser: Browser, host: string, primeUrl: string): Promise<boolean | 'cooling'> => {
       let page: Page | undefined;
       try {
         page = await browser.newPage();
         // The same page preparation a real fetch gets: the challenge reads the profile, so a proof
         // run on a differently-shaped page proves nothing about the fetches that follow it.
         await preparePage(page, options);
-        // A relaunch's proof is a request no caller clocked: it passes the host clock on its own.
+        // A relaunch's proof is a request no caller clocked: it passes the host clock on its own, and
+        // is vetoed in its send block if the host's cooldown opened while it waited for the floor.
         const tab = page;
-        const primed = await pacer.send(primeUrl, 'sessionPrime', () => tab.goto(primeUrl, { waitUntil: 'domcontentloaded', timeout: resolveNavTimeout(options.navTimeoutMs) }));
+        const primed = await pacer.send(primeUrl, 'sessionPrime', async () => {
+          if (hostCooling(host)) throw new CooldownVeto(host);
+          return tab.goto(primeUrl, { waitUntil: 'domcontentloaded', timeout: resolveNavTimeout(options.navTimeoutMs) });
+        });
         return (await awaitChallengeClearanceOutcome(challengeAwarePage(page), primed, primeUrl)) !== 'unresolved';
-      } catch {
-        return false;
+      } catch (err) {
+        return err instanceof CooldownVeto ? 'cooling' : false;
       } finally {
         if (page) await page.close().catch(() => undefined);
       }
     };
+    // The pool asks this before launching anything: a cooling host is never proven.
+    return Object.assign(prove, { cooling: hostCooling });
   }
 
   /**

@@ -4,6 +4,7 @@ import type { Browser, Page } from 'puppeteer';
 import { BrowserPool } from '../../services/genericScraper';
 import { createScrapingService } from '../../services/engineServices/scrapingService';
 import { clearChallengeGates } from '../../services/browserChallenge';
+import { ChallengeCooldown } from '../../services/challengeCooldown';
 import { GATED_BROWSER_MAX_AGE_MS, getHostConcurrency, resetHostConcurrency } from '../../services/gatedBrowsers';
 
 /**
@@ -346,14 +347,25 @@ describe('browser lane gated browsers', () => {
    * to earn one inline. Measured in production at 00:39:41, 86 s after a relaunch, that navigation
    * sat on the interstitial past the 30 s budget: the lane reported a challenge page, a 30-minute
    * host cooldown opened, 15 queued items were dropped — and the SAME browser instance served the
-   * host in 6 s as soon as the cooldown expired. One retry is what stands between those outcomes.
+   * host in 6 s as soon as the cooldown expired. One more navigation is what stands between those
+   * outcomes — given only on the evidence that Cloudflare issued the clearance during the wait (U1).
    */
-  it('retries the FIRST navigation for a host once when its challenge never clears', async () => {
+  it('re-navigates the FIRST navigation for a host once when its clearance was issued during the wait', async () => {
     wireChallengedTabs((nth) => nth === 0);
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.useFakeTimers();
     try {
-      const service = createScrapingService();
+      // The clearance lands in the jar after the wait's first read; the interstitial never reloads.
+      let reads = 0;
+      const jar = async () => (++reads > 1 ? [{ name: 'cf_clearance', domain: '.suruga-ya.jp', expires: 1_800_000_000 }] : []);
+      const newPage = jest.mocked(puppeteer.launch).getMockImplementation()!;
+      jest.mocked(puppeteer.launch).mockImplementationOnce(async (config: any) => {
+        const browser: any = await newPage(config);
+        const open = browser.newPage.getMockImplementation();
+        browser.newPage.mockImplementation(async () => Object.assign(await open(), { cookies: jest.fn(jar) }));
+        return browser;
+      });
+      const service = createScrapingService(undefined, { cooldown: new ChallengeCooldown() });
 
       const fetching = service.browserFetch(SURUGAYA, { challengeGated: true, proxyServer: PROXY });
       await jest.advanceTimersByTimeAsync(40_000);
@@ -366,7 +378,7 @@ describe('browser lane gated browsers', () => {
       expect(BrowserPool.gatedLaneStats('residential').firstNavigationRetries).toBe(1);
       expect(BrowserPool.gatedLaneStats('residential').firstNavigationRecoveries).toBe(1);
       expect(warnSpy.mock.calls.map((call) => String(call[0]))
-        .some((line) => line.includes('first navigation for www.suruga-ya.jp'))).toBe(true);
+        .some((line) => line.includes('www.suruga-ya.jp on the residential browser: cf_clearance was issued'))).toBe(true);
     } finally {
       jest.useRealTimers();
       warnSpy.mockRestore();
