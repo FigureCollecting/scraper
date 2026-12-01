@@ -81,6 +81,29 @@ const gatedHosts = new Set<string>();
 export interface ChallengeCookie {
   name: string;
   domain: string;
+  /** Epoch SECONDS (puppeteer's unit); -1 or absent for a session cookie. Read for the diagnostic only. */
+  expires?: number;
+}
+
+/**
+ * What the lane knows about a host's `cf_clearance` at one instant: whether it is in the jar and
+ * when it expires. Deliberately carries NO value — the cookie's value is a credential, and nothing
+ * the lane logs, returns or stores may hold it (A5).
+ */
+export interface ClearanceSnapshot {
+  present: boolean;
+  /** Epoch seconds, or undefined for a session cookie / no cookie. */
+  expires?: number;
+}
+
+/** How a challenge wait ended, with the clearance evidence it saw. */
+export interface ChallengeWait {
+  outcome: ChallengeOutcome;
+  /**
+   * Whether Cloudflare issued a clearance for this host DURING the wait: the cookie appeared, or an
+   * existing one's expiry moved (a re-issue). The positive evidence the one re-navigation is gated on.
+   */
+  clearanceIssued: boolean;
 }
 
 /** The minimal page surface the clearance wait drives (mockable, no puppeteer import needed). */
@@ -178,10 +201,52 @@ function cookieCoversHost(domain: string, host: string): boolean {
  * and sends the wait down its fallback.
  */
 async function hasClearanceCookie(page: ChallengeAwarePage, host: string | undefined): Promise<boolean | undefined> {
+  return (await readClearance(page, host))?.present;
+}
+
+/**
+ * The host's clearance as metadata only: presence and expiry, copied field by field so the cookie's
+ * value is never held past this function. `undefined` ⇒ the page surface cannot answer.
+ */
+async function readClearance(page: ChallengeAwarePage, host: string | undefined): Promise<ClearanceSnapshot | undefined> {
   if (typeof page.cookies !== 'function' || !host) return undefined;
   const cookies = await page.cookies().catch(() => undefined);
   if (!Array.isArray(cookies)) return undefined;
-  return cookies.some(cookie => cookie?.name === CLEARANCE_COOKIE && cookieCoversHost(String(cookie?.domain ?? ''), host));
+  const found = cookies.find(cookie => cookie?.name === CLEARANCE_COOKIE && cookieCoversHost(String(cookie?.domain ?? ''), host));
+  if (!found) return { present: false };
+  const expires = typeof found.expires === 'number' && found.expires > 0 ? found.expires : undefined;
+  return { present: true, ...(expires !== undefined ? { expires } : {}) };
+}
+
+/** Whether the clearance appeared, or was re-issued (its expiry moved), between two reads. */
+function clearanceIssuedBetween(before: ClearanceSnapshot | undefined, after: ClearanceSnapshot | undefined): boolean {
+  if (!after?.present) return false;
+  if (!before?.present) return before !== undefined;
+  return before.expires !== after.expires;
+}
+
+/**
+ * THE DIAGNOSTIC LINE (browser lane U1, R1): one per challenge outcome, so the log can tell a short
+ * clearance lifetime from an exit-IP change. Host, outcome, elapsed time, whether `cf_clearance` is
+ * in the jar, its expiry, whether it was (re)issued during the wait, and whether the URL still
+ * carries the round-trip token. Metadata only: no cookie value, no other cookie's anything.
+ */
+function logChallengeDiagnostic(
+  host: string | undefined,
+  outcome: ChallengeOutcome,
+  elapsedMs: number,
+  after: ClearanceSnapshot | undefined,
+  issued: boolean,
+  roundTrip: boolean,
+): void {
+  const presence = after === undefined ? 'unknown' : after.present ? 'present' : 'absent';
+  const expires = after?.expires !== undefined ? new Date(after.expires * 1000).toISOString() : after?.present ? 'session' : 'none';
+  // eslint-disable-next-line no-console
+  // lgtm[js/log-injection] — host is caller-influenced; sanitize before logging
+  console.log(
+    `[CHALLENGE-DIAG] host=${sanitizeForLog(host ?? 'unknown')} outcome=${outcome} elapsedMs=${elapsedMs} ` +
+    `cf_clearance=${presence} expires=${expires} reissued=${issued ? 'yes' : 'no'} roundTrip=${roundTrip ? 'yes' : 'no'}`,
+  );
 }
 
 /** Whether the document is still parsing (`readyState === 'loading'`). Unknowable ⇒ false. */
@@ -259,18 +324,41 @@ export async function awaitChallengeClearanceOutcome(
   url: string,
   options: { timeoutMs?: number; pollMs?: number } = {},
 ): Promise<ChallengeOutcome> {
+  return (await awaitChallengeClearanceWait(page, response, url, options)).outcome;
+}
+
+/**
+ * The same wait, also reporting whether a clearance was issued during it (see {@link ChallengeWait}),
+ * and writing the one diagnostic line a challenge outcome gets.
+ */
+export async function awaitChallengeClearanceWait(
+  page: ChallengeAwarePage,
+  response: ChallengeAwareResponse | null | undefined,
+  url: string,
+  options: { timeoutMs?: number; pollMs?: number } = {},
+): Promise<ChallengeWait> {
   const headerSaysChallenge = isChallengeResponse(response?.headers?.());
   const title = await page.title().catch(() => '');
   const showsChallenge = async (currentTitle: string): Promise<boolean> =>
     isChallengeTitle(currentTitle) || await hasChallengeMarkers(page);
-  if (!headerSaysChallenge && !(await showsChallenge(title))) return 'none';
+  if (!headerSaysChallenge && !(await showsChallenge(title))) return { outcome: 'none', clearanceIssued: false };
 
   const host = challengeHost(url);
   if (host) markChallengeGated(host);
 
   const timeoutMs = options.timeoutMs ?? CHALLENGE_CLEARANCE_TIMEOUT_MS;
   const pollMs = options.pollMs ?? CHALLENGE_POLL_MS;
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  // What the jar held when the challenge was first seen: the baseline a (re)issue is measured from.
+  const before = await readClearance(page, host);
+  const finish = async (outcome: ChallengeOutcome): Promise<ChallengeWait> => {
+    const after = await readClearance(page, host);
+    const clearanceIssued = clearanceIssuedBetween(before, after);
+    const roundTrip = typeof page.url === 'function' && CHALLENGE_ROUND_TRIP.test(page.url() ?? '');
+    logChallengeDiagnostic(host, outcome, Date.now() - startedAt, after, clearanceIssued, roundTrip);
+    return { outcome, clearanceIssued };
+  };
   let current = title;
   // A challenge has been SEEN, so the wait now leaves only on POSITIVE evidence that the store's own
   // document is up: no interstitial markers AND the clearance in hand (see clearanceSettled).
@@ -279,7 +367,7 @@ export async function awaitChallengeClearanceOutcome(
       // eslint-disable-next-line no-console
       // lgtm[js/log-injection] — url is caller-influenced; sanitize before logging
       console.warn(`[CHALLENGE] ${sanitizeForLog(url)} was still showing the Cloudflare interstitial after ${timeoutMs}ms — capturing whatever rendered`);
-      return 'unresolved';
+      return finish('unresolved');
     }
     await sleep(pollMs);
     current = await page.title().catch(() => current);
@@ -290,7 +378,7 @@ export async function awaitChallengeClearanceOutcome(
   // post-challenge document is a navigation the caller's `goto` never waited on, so wait for it
   // here — until the HTML is parsed (`readyState` past `loading`), bounded by the same deadline.
   await awaitDocumentParsed(page, deadline, pollMs);
-  return 'cleared';
+  return finish('cleared');
 }
 
 /** Poll `document.readyState` until the document is past `loading`, or the deadline passes. */

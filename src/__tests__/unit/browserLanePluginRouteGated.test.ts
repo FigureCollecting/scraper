@@ -1,8 +1,9 @@
 /**
  * The plugin service on the host clock (QB-U30b caller 'pluginRoute') on the GATED lane: each tab's
  * page-level requests pass the clock at the request (interception on the tab), and the gated runner
- * still reads the challenge outcome off the tab, so the first-navigation retry (the 2026-09-11 fix)
- * works for plugin routes too. Puppeteer is mocked; fixture host only.
+ * still reads the challenge outcome off the tab, so the evidence-gated re-navigation (browser lane
+ * U1, successor of the 2026-09-11 first-navigation retry) works for plugin routes too. Puppeteer is
+ * mocked; fixture host only.
  */
 import { jest } from '@jest/globals';
 import puppeteer from 'puppeteer';
@@ -21,8 +22,13 @@ describe('plugin service on the gated lane', () => {
   const savedMode = process.env.BROWSER_LAUNCH_MODE;
   let models: Array<ReturnType<typeof requestModelPage>>;
 
-  /** A tab that models request issue and interception; the first one stays on the interstitial. */
+  /**
+   * A tab that models request issue and interception; the first one stays on the interstitial while
+   * Cloudflare issues the host its clearance mid-wait (the evidence the one re-navigation needs).
+   */
   const newMockPage = (stuck: boolean): jest.Mocked<Page> => {
+    let reads = 0;
+    const jar = async () => (stuck && ++reads > 1 ? [{ name: 'cf_clearance', domain: '.gated.example.test', expires: 1_800_000_000 }] : []);
     const model = requestModelPage({
       respond: url => ({
         status: () => 200,
@@ -33,6 +39,7 @@ describe('plugin service on the gated lane', () => {
         title: jest.fn<(...a: any[]) => any>().mockResolvedValue(stuck ? 'Just a moment...' : 'Lucy'),
         content: jest.fn<(...a: any[]) => any>().mockResolvedValue(stuck ? '<html>interstitial</html>' : '<html>store</html>'),
         evaluate: jest.fn<(...a: any[]) => any>().mockResolvedValue('body'),
+        cookies: jest.fn(jar),
       },
     });
     models.push(model);
@@ -69,7 +76,7 @@ describe('plugin service on the gated lane', () => {
     resetHostConcurrency();
   });
 
-  it('retries the first navigation once through the paced page, each navigation passing the clock', async () => {
+  it('re-navigates once on clearance evidence through the paced page, each navigation passing the clock', async () => {
     const events: string[] = [];
     const pacer: PageRequestPacer = {
       first: url => { events.push(`first ${url}`); },

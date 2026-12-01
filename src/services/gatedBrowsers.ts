@@ -202,6 +202,20 @@ export const MAX_CONCURRENT_PAGES_PER_HOST = 2;
 export const GATED_RELAUNCH_RETRY_MS = 5 * 60 * 1000;
 
 /**
+ * The ceiling on the wait after FAILED proofs. A proof that keeps failing is a store request spent
+ * every five minutes for nothing (11-29..12-01: 25 failed proofs, a median 1.5 h apart, the same
+ * interstitial every time), so the wait doubles from GATED_RELAUNCH_RETRY_MS with each failure in a
+ * row, up to four hours. A passing proof starts it over.
+ */
+export const GATED_PROOF_RETRY_MAX_MS = 4 * 60 * 60 * 1000;
+
+/** The wait before the next relaunch attempt after `failures` proofs have failed in a row. */
+export function gatedProofRetryDelayMs(failures: number): number {
+  const doublings = Math.min(Math.max(failures - 1, 0), 32);
+  return Math.min(GATED_RELAUNCH_RETRY_MS * 2 ** doublings, GATED_PROOF_RETRY_MAX_MS);
+}
+
+/**
  * The key a host's concurrency is counted under. Egress is part of it because the same host on two
  * exits is two different browsers: a slot in one says nothing about the other.
  */
@@ -327,6 +341,19 @@ export interface GatedBrowserEntry {
    */
   navigatedHosts: Set<string>;
   /**
+   * Hosts whose session prime has been ATTEMPTED on this instance, whatever it ended in. A prime is
+   * sent once per (instance, host), as before U1: re-priming after a prime that did not clear would add
+   * a request to every visit of a hard-blocked store. `primedHosts` (the proof set) holds only the
+   * primes that cleared.
+   */
+  primeAttemptedHosts: Set<string>;
+  /**
+   * Hosts whose evidence-gated re-navigation was spent on this instance without clearing. Until one of
+   * the host's visits clears, it gets no further re-navigation: at most one extra request per challenge
+   * streak, however often Cloudflare re-issues a clearance the page never acts on.
+   */
+  renavigationSpentHosts: Set<string>;
+  /**
    * Set when the browser is being taken out of service. It ABANDONS a drain that is waiting on
    * in-flight tabs — shutdown closes the handle immediately rather than waiting out a stuck page.
    */
@@ -355,6 +382,8 @@ export interface GatedLaneStats {
   firstNavigationRecoveries: number;
   /** Epoch ms before which no further relaunch is attempted (set by a failed proof). */
   retryAfter: number;
+  /** Proofs failed in a row; sets the doubling wait (gatedProofRetryDelayMs). A passing proof resets it. */
+  proofFailureStreak: number;
   /** Why the last relaunch was built. */
   lastRelaunchReason: GatedRelaunchReason | null;
   /** Navigations that have failed in a row on this lane; any success resets it to zero. */
@@ -417,6 +446,7 @@ export function newGatedLaneStats(): GatedLaneStats {
     firstNavigationRetries: 0,
     firstNavigationRecoveries: 0,
     retryAfter: 0,
+    proofFailureStreak: 0,
     lastRelaunchReason: null,
     navFailureStreak: 0,
     carryOverBlocked: false,
@@ -551,7 +581,15 @@ export function noteCarriedProofFailure(stats: GatedLaneStats, failedHost: strin
  * whether the challenge cleared. Injected by the fetch layer rather than implemented here, because
  * the clearance wait lives with the navigation code and this module deliberately imports no Chrome.
  */
-export type GatedBrowserProof = (browser: Browser, host: string, primeUrl: string) => Promise<boolean>;
+export type GatedBrowserProof = ((browser: Browser, host: string, primeUrl: string) => Promise<boolean | 'cooling'>) & {
+  /**
+   * Whether `host`'s challenge cooldown is open right now. A proof is a store request no caller
+   * queued, so a cooling host is never proven (11-29..12-01: 19 of 25 proofs went to a host inside
+   * its own cooldown). The proof itself answers 'cooling' when the cooldown opened during its wait
+   * for the host floor; either way the host is skipped, which is not a failure.
+   */
+  cooling?: (host: string) => boolean;
+};
 
 /** The operator view of one gated browser for /health/detailed (counts only, no handles). */
 export interface GatedBrowserView {

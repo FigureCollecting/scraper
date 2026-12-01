@@ -45,6 +45,7 @@ import {
   GATED_RELAUNCH_RETRY_MS,
   GATED_RSS_SAMPLE_MS,
   gatedBrowserView,
+  gatedProofRetryDelayMs,
   gateGatedRelaunch,
   newGatedLaneStats,
   noteCarriedProofFailure,
@@ -964,6 +965,8 @@ export class BrowserPool {
             pagesOpen: 0,
             primedHosts: new Map<string, string>(),
             navigatedHosts: new Set<string>(),
+            primeAttemptedHosts: new Set<string>(),
+            renavigationSpentHosts: new Set<string>(),
           };
           this.gatedBrowsers_.set(egress, entry);
           // The browser this one REPLACES keeps serving its in-flight tabs until they finish.
@@ -1027,7 +1030,8 @@ export class BrowserPool {
    * prime URL we already know, so re-priming costs a request we would have spent on the first fetch
    * anyway and answers the only question that matters — does this profile clear the challenge? A
    * host with no prime URL cannot be proven without spending a store request on a page nobody asked
-   * for, so it is not probed; the first-navigation grace in the gated fetch path covers it instead.
+   * for, so it is not probed; its first visit on the replacement earns the clearance inline (with the
+   * evidence-gated re-navigation, if Cloudflare issues one the page does not act on).
    */
   private static async relaunchGatedBrowser(
     egress: EgressKind,
@@ -1037,6 +1041,13 @@ export class BrowserPool {
     prove?: GatedBrowserProof,
   ): Promise<void> {
     const stats = this.gatedLaneStats(egress);
+    // A proof may not be sent to a host whose cooldown is open. When that is every host the proof
+    // would visit, nothing can be proven: defer the whole relaunch, launch nothing, count no failure.
+    const cooling = (host: string): boolean => prove?.cooling?.(host) === true;
+    if (prove && outgoing.primedHosts.size > 0 && [...outgoing.primedHosts.keys()].every(cooling)) {
+      this.deferGatedRelaunch(egress, stats, outgoing.primedHosts.size);
+      return;
+    }
     console.log(`[BROWSER POOL] Launching the ${egress} challenge-lane browser (reason=${reason})...`);
 
     let browser: Browser;
@@ -1071,14 +1082,25 @@ export class BrowserPool {
     const primed = new Map<string, string>();
     let proven = true;
     let failedHost = '';
+    let skipped = 0;
     try {
       if (prove) {
         for (const [host, primeUrl] of outgoing.primedHosts) {
-          let ok = false;
+          // Asked again per host: a cooldown can open while an earlier host's proof runs. A skipped
+          // host is NOT primed on the replacement; its next fetch after the cooldown primes it inline.
+          if (cooling(host)) {
+            skipped++;
+            continue;
+          }
+          let ok: boolean | 'cooling' = false;
           try {
             ok = await prove(browser, host, primeUrl);
           } catch {
             ok = false;
+          }
+          if (ok === 'cooling') {
+            skipped++;
+            continue;
           }
           if (!ok) {
             proven = false;
@@ -1096,10 +1118,14 @@ export class BrowserPool {
     // a shutdown). The replacement we just built is no longer anyone's — close it rather than
     // install it over whatever took our place.
     const superseded = this.gatedBrowsers_.get(egress) !== outgoing;
-    if (!proven || superseded) {
+    // Every host was skipped for a cooldown that opened meanwhile: nothing was proven, nothing failed.
+    const nothingProven = proven && skipped > 0 && primed.size === 0;
+    if (!proven || superseded || nothingProven) {
+      if (nothingProven && !superseded) this.deferGatedRelaunch(egress, stats, skipped);
       if (!proven) {
         stats.relaunchFailures++;
-        stats.retryAfter = Date.now() + GATED_RELAUNCH_RETRY_MS;
+        stats.proofFailureStreak++;
+        stats.retryAfter = Date.now() + gatedProofRetryDelayMs(stats.proofFailureStreak);
         // The carried session is the first suspect when a proof fails — but only for the host it
         // failed on. Every host the loop passed before this one cleared WITH its carried clearance.
         let carriedNote = '';
@@ -1111,7 +1137,8 @@ export class BrowserPool {
         }
         console.warn(
           `[BROWSER POOL] the ${egress} challenge-lane replacement FAILED its proof on ${sanitizeForLog(failedHost)} — ` +
-          `keeping the running browser (relaunchFailures=${stats.relaunchFailures})${carriedNote}`,
+          `keeping the running browser (relaunchFailures=${stats.relaunchFailures}, ` +
+          `next attempt in ${Math.round((stats.retryAfter - Date.now()) / 60_000)} min)${carriedNote}`,
         );
       }
       await browser.close().catch((err: unknown) => {
@@ -1128,6 +1155,9 @@ export class BrowserPool {
       pagesOpen: 0,
       primedHosts: primed,
       navigatedHosts: new Set<string>(),
+      // A proven host was primed by its proof; the others prime once, inline, on their next visit.
+      primeAttemptedHosts: new Set<string>(primed.keys()),
+      renavigationSpentHosts: new Set<string>(),
     };
     this.gatedBrowsers_.set(egress, entry);
     stats.relaunchCount++;
@@ -1135,6 +1165,7 @@ export class BrowserPool {
     stats.lastRelaunchReason = reason;
     stats.drainedTabsAtRelaunch = outgoing.pagesOpen;
     // A proven replacement has answered the question the block was protecting against.
+    stats.proofFailureStreak = 0;
     stats.carryOverBlocked = false;
     stats.carryBlockedHosts = [];
     stats.navFailureStreak = 0;
@@ -1152,6 +1183,19 @@ export class BrowserPool {
       `${primed.size} host(s) re-primed, ${carried} cookie(s) carried)`,
     );
     this.retireGatedBrowserInBackground(outgoing);
+  }
+
+  /**
+   * Put off a relaunch whose proof could only have gone to cooling hosts. No store request is sent and
+   * no failure is counted (the proof never ran, so it says nothing about the replacement); the lane
+   * asks again after the plain retry wait, which costs nothing but this check.
+   */
+  private static deferGatedRelaunch(egress: EgressKind, stats: GatedLaneStats, hosts: number): void {
+    stats.retryAfter = Date.now() + GATED_RELAUNCH_RETRY_MS;
+    console.log(
+      `[BROWSER POOL] ${egress} challenge-lane relaunch deferred: ${hosts} primed host(s) cooling — no proof sent ` +
+      `(relaunchFailures=${stats.relaunchFailures}, next check in ${Math.round(GATED_RELAUNCH_RETRY_MS / 60_000)} min)`,
+    );
   }
 
   /**
