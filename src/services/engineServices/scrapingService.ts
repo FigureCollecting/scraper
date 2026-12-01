@@ -592,7 +592,12 @@ export function createScrapingService(
    * intercepted (byte-identical) and each page-level request is only reported to the observer.
    * A request that can no longer be resolved (its page closed meanwhile) is dropped quietly.
    */
-  async function clockPageRequests(page: Page, caller: HostClockCaller, targetUrl: string | undefined): Promise<void> {
+  async function clockPageRequests(
+    page: Page,
+    caller: HostClockCaller,
+    targetUrl: string | undefined,
+    veto?: () => boolean,
+  ): Promise<void> {
     if (!pacer.holds(targetUrl)) {
       page.on('request', request => {
         if (isPageLevelRequest(page, request)) pacer.observe(request.url(), caller);
@@ -605,7 +610,12 @@ export function createScrapingService(
         request.continue().catch(() => undefined);
         return;
       }
-      pacer.send(request.url(), caller, () => request.continue()).catch(() => request.abort('blockedbyclient').catch(() => undefined));
+      // `veto` is asked INSIDE the send block, after the floor wait: a vetoed request is aborted and
+      // never reaches the host (the evidence-gated re-navigation, when the host's cooldown opened).
+      pacer.send(request.url(), caller, async () => {
+        if (veto?.()) throw new CooldownVeto(challengeHost(request.url()) ?? 'host');
+        return request.continue();
+      }).catch(() => request.abort('blockedbyclient').catch(() => undefined));
     });
   }
 
@@ -640,7 +650,9 @@ export function createScrapingService(
    * service, so this extra one passes the host clock on its own as 'sessionPrime' (as every later
    * request of a call does), spaced at the host floor from the first. It is vetoed inside its send
    * block if the host's cooldown opened while it waited. In the plugin service every page-level
-   * request is already clocked at the request, so the veto is asked once, just before navigating.
+   * request is clocked at the request, inside the page's interception: the veto is asked there too,
+   * after the floor wait, and a vetoed request is aborted before it leaves. Whatever the plugin's
+   * code makes of the aborted navigation, the visit then keeps its first capture.
    */
   async function renavigate<T>(page: Page, fn: (page: Page) => Promise<T>, host: string, targetUrl: string | undefined): Promise<T> {
     const unlessCooling = async (): Promise<T> => {
@@ -648,8 +660,21 @@ export function createScrapingService(
       return fn(page);
     };
     if (clockCaller) {
-      await clockPageRequests(page, clockCaller, targetUrl);
-      return unlessCooling();
+      let vetoed = false;
+      const veto = (): boolean => {
+        if (hostCooling(host)) vetoed = true;
+        return vetoed;
+      };
+      await clockPageRequests(page, clockCaller, targetUrl, veto);
+      let value: T;
+      try {
+        value = await unlessCooling();
+      } catch (err) {
+        if (vetoed) throw new CooldownVeto(host);
+        throw err;
+      }
+      if (vetoed) throw new CooldownVeto(host);
+      return value;
     }
     return pacer.send(targetUrl ?? `https://${host}/`, 'sessionPrime', unlessCooling);
   }
@@ -703,7 +728,13 @@ export function createScrapingService(
       const firstOnInstance = !entry.navigatedHosts.has(host);
       try {
         const attempt = await runGatedAttempt(fn, options, entry, host, egress);
+        // A visit that got through ends the host's challenge streak, and with it the spent re-navigation.
+        if (attempt.outcome !== 'unresolved') entry.renavigationSpentHosts.delete(host);
         if (attempt.outcome !== 'unresolved' || !attempt.clearanceIssued) return attempt.value;
+        // ONE PER STREAK: a re-navigation that already failed on this instance is not repeated until a
+        // visit of this host clears — a store that keeps issuing clearances the page never acts on
+        // would otherwise cost two requests on every challenged visit.
+        if (entry.renavigationSpentHosts.has(host)) return attempt.value;
         if (hostCooling(host)) {
           // eslint-disable-next-line no-console
           // lgtm[js/log-injection] — host is caller-influenced; sanitize before logging
@@ -721,6 +752,8 @@ export function createScrapingService(
           return attempt.value;
         }
         const recovered = retry.outcome !== 'unresolved';
+        if (recovered) entry.renavigationSpentHosts.delete(host);
+        else entry.renavigationSpentHosts.add(host);
         BrowserPool.recordGatedFirstNavigationRetry(egress, recovered);
         // eslint-disable-next-line no-console
         // lgtm[js/log-injection] — host is caller-influenced; sanitize before logging
@@ -757,8 +790,10 @@ export function createScrapingService(
       await preparePage(page, options);
       // SESSION PRIME on a cold profile: anitoys' search results 404 without a same-session homepage
       // visit, so the origin root is navigated once per (browser instance, host), before the target.
-      // Never on a re-navigation: that is the visit's ONE extra request, and it goes to the target.
-      const primeUrl = !renavigation && options.primeUrl && !entry.primedHosts.has(host) ? options.primeUrl : undefined;
+      // ONCE per (instance, host), whatever it ended in: a prime that did not clear is not repeated on
+      // later visits (that would add a request to every visit of a hard-blocked store), and the
+      // re-navigation, which follows an attempt that already primed, goes straight to the target.
+      const primeUrl = options.primeUrl && !entry.primeAttemptedHosts.has(host) ? options.primeUrl : undefined;
       if (primeUrl) {
         const tab = page;
         const prime: { outcome: ChallengeOutcome } = { outcome: 'none' };
@@ -770,9 +805,10 @@ export function createScrapingService(
           prime.outcome = await awaitChallengeClearanceOutcome(challengeAwarePage(tab), primed, primeUrl);
           return primed;
         });
+        entry.primeAttemptedHosts.add(host);
         // PRIMED ONLY WHEN IT CLEARED (or met no challenge). An `unresolved` prime never loaded the
-        // homepage, so the host is not primed: its next visit primes again, and a relaunch does not
-        // spend a proof on a host this browser never actually primed.
+        // homepage, so the host is not in the proof set: a relaunch does not spend a proof on a host
+        // this browser never actually primed (its replacement primes it once, inline).
         // Keyed by the URL that primed it, because a RELAUNCH must re-prove this host on the
         // replacement browser and has no other way to learn where to navigate.
         if (prime.outcome !== 'unresolved') entry.primedHosts.set(host, primeUrl);

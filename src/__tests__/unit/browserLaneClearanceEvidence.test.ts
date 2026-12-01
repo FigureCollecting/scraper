@@ -31,6 +31,10 @@ describe('browser lane clearance evidence', () => {
     jarDuringWait?: Cookie[];
     /** Per-URL override: a URL listed here is clean regardless of `stuck`. */
     cleanUrls?: string[];
+    /** Per-URL jar contents after the first poll of that navigation's wait (beats jarDuringWait). */
+    jarByUrl?: Record<string, Cookie[]>;
+    /** The jar cannot be read the first time it is asked. */
+    failFirstRead?: boolean;
   }
 
   let gotos: Array<{ url: string; at: number }>;
@@ -59,13 +63,22 @@ describe('browser lane clearance evidence', () => {
       }),
       title: jest.fn<(...a: any[]) => any>().mockImplementation(async () => {
         polls++;
-        if (polls === 2 && script.jarDuringWait) jar = script.jarDuringWait;
+        const scripted = script.jarByUrl?.[current] ?? script.jarDuringWait;
+        if (polls === 2 && scripted) jar = scripted;
         return stuckOn() ? 'Just a moment...' : 'Lucy';
       }),
       content: jest.fn<(...a: any[]) => any>().mockImplementation(async () => (stuckOn() ? '<html>interstitial</html>' : '<html>store</html>')),
       evaluate: jest.fn<(...a: any[]) => any>().mockResolvedValue('complete'),
       url: jest.fn(() => current),
-      browserContext: jest.fn(() => ({ cookies: async () => jar })),
+      browserContext: jest.fn(() => ({
+        cookies: async () => {
+          if (script.failFirstRead) {
+            script.failFirstRead = false;
+            throw new Error('target closed');
+          }
+          return jar;
+        },
+      })),
       emulateTimezone: jest.fn<(...a: any[]) => any>().mockResolvedValue(undefined),
       setViewport: jest.fn<(...a: any[]) => any>().mockResolvedValue(undefined),
       setUserAgent: jest.fn<(...a: any[]) => any>().mockResolvedValue(undefined),
@@ -232,12 +245,59 @@ describe('browser lane clearance evidence', () => {
       expect(cooldown.list()).toEqual([]);
     });
 
-    it('skips the prime on the re-navigation, so a primed visit still sends at most one extra request', async () => {
-      scripts = [{ stuck: true, jarDuringWait: [clearance(EXPIRES_1)], cleanUrls: [PRIME] }, { stuck: false }];
+    it('never re-primes on the re-navigation after a prime that did not clear: one extra request, to the target', async () => {
+      // The prime stays on the interstitial (clearance issued, no reload); so does the target, whose
+      // wait sees the clearance re-issued. The host is NOT primed, yet the re-navigation goes straight
+      // to the target: re-priming there would make it two extra requests.
+      scripts = [
+        { stuck: true, jarByUrl: { [PRIME]: [clearance(EXPIRES_1)], [TARGET]: [clearance(EXPIRES_2)] } },
+        { stuck: false },
+      ];
       const service = createScrapingService(undefined, { pacer: floorPacer(0).pacer, cooldown: new ChallengeCooldown() });
 
-      await run(service.browserFetch(TARGET, { challengeGated: true, proxyServer: PROXY, primeUrl: PRIME }));
+      const body = await run(service.browserFetch(TARGET, { challengeGated: true, proxyServer: PROXY, primeUrl: PRIME }));
       expect(gotos.map((g) => g.url)).toEqual([PRIME, TARGET, TARGET]);
+      expect(body).toBe('<html>store</html>');
+      const entry = await BrowserPool.getGatedBrowser('residential', PROXY);
+      expect(entry.primedHosts.has(HOST)).toBe(false);
+    });
+
+    it('re-navigates at most once per challenge streak: a failed re-navigation spends it until a visit clears', async () => {
+      const service = createScrapingService(undefined, { pacer: floorPacer(0).pacer, cooldown: new ChallengeCooldown() });
+      const perVisit: number[] = [];
+      const visit = async (tabs: TabScript[]): Promise<void> => {
+        scripts = tabs;
+        const before = gotos.length;
+        await run(service.browserFetch(TARGET, { challengeGated: true, proxyServer: PROXY }));
+        perVisit.push(gotos.length - before);
+      };
+
+      await visit([{ stuck: true, jarDuringWait: [clearance(EXPIRES_1)] }, { stuck: true, jarDuringWait: [clearance(EXPIRES_2)] }]);
+      await visit([{ stuck: true, jarDuringWait: [clearance(EXPIRES_1 + 7)] }, { stuck: false }]);
+      await visit([{ stuck: false }]);
+      await visit([{ stuck: true, jarDuringWait: [clearance(EXPIRES_1 + 9)] }, { stuck: false }]);
+
+      // Streak 1: one re-navigation that failed, then none. A clean visit ends the streak; the next
+      // challenged visit with evidence may re-navigate again.
+      expect(perVisit).toEqual([2, 1, 1, 2]);
+    });
+
+    it('does not re-navigate on a SESSION cf_clearance that was there before and after the wait', async () => {
+      jar = [clearance(-1)];
+      scripts = [{ stuck: true, jarDuringWait: [clearance(-1)] }, { stuck: false }];
+      const service = createScrapingService(undefined, { pacer: floorPacer(0).pacer, cooldown: new ChallengeCooldown() });
+
+      await run(service.browserFetch(TARGET, { challengeGated: true, proxyServer: PROXY }));
+      expect(gotos.map((g) => g.url)).toEqual([TARGET]);
+      expect(allOutput()).toContain('cf_clearance=present expires=session reissued=no');
+    });
+
+    it('does not re-navigate when the jar could not be read at the start of the wait (no baseline, no evidence)', async () => {
+      scripts = [{ stuck: true, failFirstRead: true, jarDuringWait: [clearance(EXPIRES_1)] }, { stuck: false }];
+      const service = createScrapingService(undefined, { pacer: floorPacer(0).pacer, cooldown: new ChallengeCooldown() });
+
+      await run(service.browserFetch(TARGET, { challengeGated: true, proxyServer: PROXY }));
+      expect(gotos.map((g) => g.url)).toEqual([TARGET]);
     });
   });
 
@@ -298,6 +358,10 @@ describe('browser lane clearance evidence', () => {
 
       expect(gotos.map((g) => g.url)).not.toContain(PRIME);
       expect(BrowserPool.gatedLaneStats('residential').relaunchFailures).toBe(0);
+      // A vetoed proof proved nothing: no replacement is installed, and the one launched is closed.
+      expect(BrowserPool.gatedLaneStats('residential').relaunchCount).toBe(0);
+      expect(await BrowserPool.getGatedBrowser('residential', PROXY)).toBe(aged);
+      expect(launchedBrowsers[1].close).toHaveBeenCalled();
     });
   });
 

@@ -341,6 +341,19 @@ export interface GatedBrowserEntry {
    */
   navigatedHosts: Set<string>;
   /**
+   * Hosts whose session prime has been ATTEMPTED on this instance, whatever it ended in. A prime is
+   * sent once per (instance, host), as before U1: re-priming after a prime that did not clear would add
+   * a request to every visit of a hard-blocked store. `primedHosts` (the proof set) holds only the
+   * primes that cleared.
+   */
+  primeAttemptedHosts: Set<string>;
+  /**
+   * Hosts whose evidence-gated re-navigation was spent on this instance without clearing. Until one of
+   * the host's visits clears, it gets no further re-navigation: at most one extra request per challenge
+   * streak, however often Cloudflare re-issues a clearance the page never acts on.
+   */
+  renavigationSpentHosts: Set<string>;
+  /**
    * Set when the browser is being taken out of service. It ABANDONS a drain that is waiting on
    * in-flight tabs — shutdown closes the handle immediately rather than waiting out a stuck page.
    */

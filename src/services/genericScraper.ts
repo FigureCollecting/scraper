@@ -965,6 +965,8 @@ export class BrowserPool {
             pagesOpen: 0,
             primedHosts: new Map<string, string>(),
             navigatedHosts: new Set<string>(),
+            primeAttemptedHosts: new Set<string>(),
+            renavigationSpentHosts: new Set<string>(),
           };
           this.gatedBrowsers_.set(egress, entry);
           // The browser this one REPLACES keeps serving its in-flight tabs until they finish.
@@ -1028,7 +1030,8 @@ export class BrowserPool {
    * prime URL we already know, so re-priming costs a request we would have spent on the first fetch
    * anyway and answers the only question that matters — does this profile clear the challenge? A
    * host with no prime URL cannot be proven without spending a store request on a page nobody asked
-   * for, so it is not probed; the first-navigation grace in the gated fetch path covers it instead.
+   * for, so it is not probed; its first visit on the replacement earns the clearance inline (with the
+   * evidence-gated re-navigation, if Cloudflare issues one the page does not act on).
    */
   private static async relaunchGatedBrowser(
     egress: EgressKind,
@@ -1152,6 +1155,9 @@ export class BrowserPool {
       pagesOpen: 0,
       primedHosts: primed,
       navigatedHosts: new Set<string>(),
+      // A proven host was primed by its proof; the others prime once, inline, on their next visit.
+      primeAttemptedHosts: new Set<string>(primed.keys()),
+      renavigationSpentHosts: new Set<string>(),
     };
     this.gatedBrowsers_.set(egress, entry);
     stats.relaunchCount++;

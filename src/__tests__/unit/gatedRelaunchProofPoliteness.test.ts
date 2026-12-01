@@ -98,6 +98,29 @@ describe('relaunch proof politeness', () => {
     expect(logSpy.mock.calls.map((c) => String(c[0])).some((l) => /relaunch deferred/.test(l))).toBe(true);
   });
 
+  it('waits the plain retry interval after a deferral instead of re-deciding on every fetch', async () => {
+    jest.useFakeTimers({ now: Date.parse('2026-11-30T05:00:00Z') });
+    await agedLane([ANITOYS]);
+    const { prove } = proofOf(true, new Set([ANITOYS]));
+    const logSpy = jest.spyOn(console, 'log');
+    const deferrals = (): number => logSpy.mock.calls.filter((c) => /relaunch deferred/.test(String(c[0]))).length;
+
+    await BrowserPool.getGatedBrowser('residential', PROXY, prove);
+    await BrowserPool.settleGatedRelaunches();
+    expect(deferrals()).toBe(1);
+    expect(BrowserPool.gatedLaneStats('residential').retryAfter).toBe(Date.now() + GATED_RELAUNCH_RETRY_MS);
+
+    jest.setSystemTime(Date.now() + GATED_RELAUNCH_RETRY_MS - 1);
+    await BrowserPool.getGatedBrowser('residential', PROXY, prove);
+    await BrowserPool.settleGatedRelaunches();
+    expect(deferrals()).toBe(1);
+
+    jest.setSystemTime(Date.now() + 1);
+    await BrowserPool.getGatedBrowser('residential', PROXY, prove);
+    await BrowserPool.settleGatedRelaunches();
+    expect(deferrals()).toBe(2);
+  });
+
   it('treats a proof that answers "cooling" at send time as a skip, not a failure', async () => {
     await agedLane([ANITOYS]);
     const prove = Object.assign(jest.fn(async () => 'cooling' as const), { cooling: () => false }) as unknown as GatedBrowserProof;

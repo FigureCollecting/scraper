@@ -40,8 +40,9 @@ describe('politeness invariant', () => {
     const rateLimit = /const RATE_LIMIT = \{[\s\S]*?\} as const;/.exec(source)?.[0];
     expect(rateLimit).toBeDefined();
     expect(sha(rateLimit!)).toBe('83bf48595185ae79d7143c535ccff84bf5df1eec3d84d39e3ddae3efb29c30db');
-    expect(source).toContain('const DEFAULT_HOST_BASE_FLOOR_MS = 4000;');
-    expect(source).toContain('const DEFAULT_HOST_HARD_FLOOR_MS = 1000;');
+    // Whole declaration lines: a changed value cannot hide behind the old text left in a comment.
+    expect(source.match(/^const DEFAULT_HOST_BASE_FLOOR_MS = .*$/gm)).toEqual(['const DEFAULT_HOST_BASE_FLOOR_MS = 4000;']);
+    expect(source.match(/^const DEFAULT_HOST_HARD_FLOOR_MS = .*$/gm)).toEqual(['const DEFAULT_HOST_HARD_FLOOR_MS = 1000;']);
   });
 
   it('leaves the browser lane window and the relaunch rate limiter unchanged', () => {
