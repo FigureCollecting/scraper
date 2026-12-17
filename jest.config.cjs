@@ -24,9 +24,10 @@ module.exports = {
   // transform above handles js/mjs/cjs, and this whitelist lets those specific
   // packages through (everything else in node_modules stays untransformed).
   // decode-uri-component 0.5.1 is ESM-only (package.json override); the patched query-string
-  // requires its .default, so jest must transform it too.
+  // requires its .default, so jest must transform it too. css-what 8 is ESM-only and
+  // cheerio-select require()s it (Node loads it natively; Jest's CommonJS runtime does not).
   transformIgnorePatterns: [
-    '/node_modules/(?!(decode-uri-component|msw|@mswjs|@open-draft|@bundled-es-modules|until-async|rettime|strict-event-emitter|headers-polyfill|outvariant|is-node-process|tough-cookie|graphql)/)'
+    '/node_modules/(?!(css-what|decode-uri-component|msw|@mswjs|@open-draft|@bundled-es-modules|until-async|rettime|strict-event-emitter|headers-polyfill|outvariant|is-node-process|tough-cookie|graphql)/)'
   ],
   collectCoverageFrom: [
     'src/**/*.ts',
