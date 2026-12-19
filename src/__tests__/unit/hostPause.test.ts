@@ -697,6 +697,26 @@ describe('one first after a stop (ruling 12-19): one send, and the rest only aft
   });
 });
 
+describe('one first after any stop, and the 20 clean pages counted only while open (N2, N3)', () => {
+  it('a stop opened by 5 gate failures in a row owes the trial too; on a host off the list it owes none', () => {
+    const cooldown = new ChallengeCooldown({ now: () => Date.now() });
+    for (const host of [MFC, 'other.test']) for (let i = 0; i < 5; i++) cooldown.recordGateFailure(host, 'HTTP 503');
+    expect([cooldown.isStopped(MFC), cooldown.isStopped('other.test')]).toEqual([true, true]);
+    jest.setSystemTime(T0 + 31 * MIN);
+    expect([cooldown.claimTrial(MFC), cooldown.claimTrial(MFC)]).toEqual([true, false]);
+    expect([cooldown.claimTrial('other.test'), cooldown.claimTrial('other.test')]).toEqual([true, true]);
+  });
+
+  it('clean pages landing during a pause do not count toward the 20', () => {
+    const cooldown = new ChallengeCooldown({ now: () => Date.now() });
+    cooldown.pauseFor429(MFC, 0, 'pause: HTTP 429');
+    for (let i = 0; i < 20; i++) cooldown.endRefusals(MFC); // all land while the 60 s pause is open
+    jest.setSystemTime(T0 + 2 * MIN);
+    cooldown.pauseFor429(MFC, 0, 'pause: HTTP 429');
+    expect(cooldown.remaining(MFC)).toBe(2 * MIN); // the run went on: the second step
+  });
+});
+
 describe('one first, every caller: whoever sends first after the window holds the host until its answer', () => {
   const imagesOf = (rig: Rig) => paceImageBytesByHost(async url => {
     await rig.transport(url);
@@ -812,6 +832,11 @@ describe('corrupt saved rows are skipped with one warning, never thrown, and pau
     ['a count of 0, -5 or 2.5', [`INSERT INTO host_refusals VALUES ('a.test', 0)`, `INSERT INTO host_refusals VALUES ('b.test', -5)`, `INSERT INTO host_refusals VALUES ('c.test', 2.5)`]],
     ['a pause with a text end, or a NULL host', [`INSERT INTO host_pauses VALUES ('${MFC}', 'soon', 'pause: x', 1)`, `INSERT INTO host_pauses VALUES (NULL, ${T0 + MIN}, 'pause: x', 1)`]],
     ['a trial with a NULL host', [`INSERT INTO host_trials VALUES (NULL)`]],
+    ['a pause ending at 9e18, more than 30 minutes ahead, or opened before the epoch (N1)', [
+      `INSERT INTO host_pauses VALUES ('${MFC}', 9000000000000000000, 'pause: x', 1)`,
+      `INSERT INTO host_pauses VALUES ('a.test', ${T0 + 31 * MIN}, 'pause: x', ${T0})`,
+      `INSERT INTO host_pauses VALUES ('b.test', ${T0 + MIN}, 'pause: x', -5)`,
+    ]],
   ])('%s', async (_what, sql) => {
     const dir = corrupt([...sql, `INSERT INTO host_refusals VALUES ('good.test', 2)`]);
     const warned = jest.spyOn(console, 'warn');

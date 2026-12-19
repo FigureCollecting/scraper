@@ -27,6 +27,7 @@ const DEFAULT_WINDOW_MS = 30 * 60_000;
  * every few hours instead of two an hour.
  */
 const DEFAULT_MAX_ESCALATED_MS = 6 * 60 * 60_000;
+import { hostPause } from './hostPause.js';
 /**
  * A streak wears off after this long with no challenge past the window's end — 24 hours. A host that
  * challenges once a week is treated as challenging for the first time, not climbing to 6 h, while a
@@ -98,7 +99,7 @@ export const PAUSE_REASON_PREFIX = 'pause:';
 
 /** The first pause after a plain 429, doubled by each further one; and the longest, also for a restored row. */
 const FIRST_PAUSE_MS = 60_000;
-const MAX_PAUSE_MS = 30 * 60_000;
+export const MAX_PAUSE_MS = 30 * 60_000;
 
 /** Clean pages in a row that end a run of 429s: one clean page between two 429s is how a rate limit looks. U2's 20. */
 export const CLEAN_PAGES_TO_END_RUN = 20;
@@ -371,6 +372,8 @@ export class ChallengeCooldown {
       skips: withinHour(prev?.skips ?? [], now),
     });
     this.persist((p) => p.saveCooldown(entry));
+    // SCRAPE_HOST_PAUSE: every stop on a listed host, whatever opened it, owes one first when it ends.
+    if (hostPause().covers(key)) this.requireTrial(key);
     // eslint-disable-next-line no-console
     console.warn(`[COOLDOWN] opened ${key} for ${Math.round(windowMs / 60_000)} min (streak ${streak}, ${reason})`);
     return entry;

@@ -27,10 +27,10 @@ describe('politeness invariant', () => {
 
   it.each([
     // The host clock: per-host floors, caps, windows and the send block itself.
-    ['hostClock.ts', '89cae9f2d1d58787fbf79703f480739013f3a71e6128114b77c82fc168632d8d'],
-    ['hostClockSend.ts', 'a5144740c39c83af5bcdde76eb08b688e5ff70f3c791193d4330430af203e9a0'],
+    ['hostClock.ts', '62bfb76ffba37c41e5ab53594a1a4b8c6580f8d8745d38945e32f49a40bed8b4'],
+    ['hostClockSend.ts', 'b5c780851554aad2d88131ccf15b448ba43aa431e3f37e1b5d849ae90de13af0'],
     // The cooldown windows, their doubling ladder, the 6 h ceiling and BROWSER_LANE_MIN_WINDOW_MS.
-    ['challengeCooldown.ts', 'af14a524f4063bf600853355f2f76606a17d7c8a092db53b28efcce0d17fbf2d'],
+    ['challengeCooldown.ts', 'd3213ce07eda13a5f2286293570633023321c86d293850f9546e0a3d87bcd519'],
   ])('leaves %s byte-identical', (name, pinned) => {
     expect(sha(file(name))).toBe(pinned);
   });

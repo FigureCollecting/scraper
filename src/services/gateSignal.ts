@@ -125,8 +125,7 @@ export function decidePause(
   const challenged = fetch.challenge === true || saysBotCheck(fetch.mitigated);
   if (challenged || status === 403) {
     const reason = `${challenged ? 'challenge page' : 'HTTP 403'} via ${lane} transport`;
-    deps.cooldown.open(host, reason, challenged ? lane : undefined);
-    deps.cooldown.requireTrial(host);
+    deps.cooldown.open(host, reason, challenged ? lane : undefined); // owes the trial (ChallengeCooldown.open)
     markStaleIfStored(deps.store, url, host, lane, reason);
     return 'challenge';
   }

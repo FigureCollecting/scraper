@@ -43,7 +43,7 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import * as fs from 'fs';
 import * as path from 'path';
-import { MAX_SAVED_REFUSALS, normalizeHost } from './challengeCooldown.js';
+import { MAX_PAUSE_MS, MAX_SAVED_REFUSALS, normalizeHost } from './challengeCooldown.js';
 import { sanitizeForLog } from '../utils/security.js';
 import type { QueuePriority, ItemStatus } from './scrapeQueue.js';
 import { isQueueLane, type HostLaneRow, type QueueLane } from './queueLane.js';
@@ -313,7 +313,10 @@ export interface ScrapeQueueStore {
  * count past 2^53 throws when read, so rows are filtered in SQL: a host that is non-empty text, whole-number
  * times, a count from 1 to MAX_SAVED_REFUSALS. Anything else is skipped and counted (UNREADABLE_ROWS).
  */
-const VALID_PAUSE = "typeof(host) = 'text' AND host <> '' AND typeof(until) = 'integer' AND typeof(opened_at) = 'integer' AND typeof(reason) = 'text'";
+// A pause ends at most MAX_PAUSE_MS after `:now` and opened no earlier than the epoch: a 9e18 (a valid
+// SQLite integer that throws in JS), a far-future end or a negative start is a corrupt row.
+const VALID_PAUSE = `typeof(host) = 'text' AND host <> '' AND typeof(until) = 'integer' AND typeof(opened_at) = 'integer' AND typeof(reason) = 'text'
+  AND until BETWEEN 0 AND :now + ${MAX_PAUSE_MS} AND opened_at BETWEEN 0 AND until`;
 const VALID_REFUSAL = `typeof(host) = 'text' AND host <> '' AND typeof(count) = 'integer' AND count BETWEEN 1 AND ${MAX_SAVED_REFUSALS}`;
 const VALID_TRIAL = "typeof(host) = 'text' AND host <> ''";
 const UNREADABLE_ROWS = `SELECT
@@ -676,7 +679,7 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
        ON CONFLICT(host) DO UPDATE SET until = excluded.until, reason = excluded.reason, opened_at = excluded.opened_at`
     ),
     removePause: db.prepare('DELETE FROM host_pauses WHERE host = ?'),
-    selPauses: db.prepare(`SELECT * FROM host_pauses WHERE ${VALID_PAUSE} AND until > ?`),
+    selPauses: db.prepare(`SELECT * FROM host_pauses WHERE ${VALID_PAUSE} AND until > :now`),
     saveTrial: db.prepare('INSERT OR IGNORE INTO host_trials (host) VALUES (?)'),
     removeTrial: db.prepare('DELETE FROM host_trials WHERE host = ?'),
     selTrials: db.prepare(`SELECT host FROM host_trials WHERE ${VALID_TRIAL}`),
@@ -1010,14 +1013,14 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
           opened_at: number;
         }>;
         write(() => stmt.dropExpiredCooldowns.run(now));
-        const pauses = (stmt.selPauses.all(now) as unknown as Array<{ host: string; until: number; reason: string; opened_at: number }>).map(
+        const pauses = (stmt.selPauses.all({ now }) as unknown as Array<{ host: string; until: number; reason: string; opened_at: number }>).map(
           (p) => ({ host: p.host, until: p.until, reason: p.reason, openedAt: p.opened_at })
         );
         write(() => stmt.dropExpiredPauses.run(now));
         const refusals = (stmt.selRefusals.all() as unknown as Array<{ host: string; count: number }>).map((r) => ({ host: r.host, count: r.count }));
         const trials = (stmt.selTrials.all() as unknown as Array<{ host: string }>).map((t) => t.host);
         // A corrupt or hand-edited row is skipped, never thrown on: a throw here would keep the queue offline.
-        const unreadable = read(() => Number((stmt.countUnreadable.get() as unknown as { n: number }).n), 0);
+        const unreadable = read(() => Number((stmt.countUnreadable.get({ now }) as unknown as { n: number }).n), 0);
         if (unreadable > 0) console.warn(`[QUEUE STORE] skipped ${unreadable} unreadable saved pause row(s)`);
 
         return {
@@ -1210,15 +1213,15 @@ function salvage(
       rows = old.prepare('SELECT * FROM queue_items').all() as unknown as ItemRow[];
       // A missing or unreadable table must not cost us the items, nor the tables after it: a file an
       // older build wrote has no pauses or refusals.
-      const optional = <T>(sql: string, fallback: T): T => {
+      const optional = <T>(sql: string, fallback: T, params: Record<string, number> = {}): T => {
         try {
-          return old.prepare(sql).all() as unknown as T;
+          return old.prepare(sql).all(params) as unknown as T;
         } catch {
           return fallback;
         }
       };
       cooldowns = optional('SELECT * FROM host_cooldowns', cooldowns);
-      pauses = optional(`SELECT * FROM host_pauses WHERE ${VALID_PAUSE}`, pauses);
+      pauses = optional(`SELECT * FROM host_pauses WHERE ${VALID_PAUSE}`, pauses, { now: Date.now() });
       refusals = optional(`SELECT host, count FROM host_refusals WHERE ${VALID_REFUSAL}`, refusals);
       trials = optional(`SELECT host FROM host_trials WHERE ${VALID_TRIAL}`, trials);
     } finally {
