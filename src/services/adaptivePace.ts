@@ -194,9 +194,9 @@ export class AdaptivePace {
     for (const setting of settings) {
       this.hosts.set(setting.host, { setting, latched: false, recent: [], rung: 0, rungEndsAt: -Infinity, windows: [] });
     }
+    // Only ever asked about a covered host (every caller below goes through `state` first).
     this.limiter = new HostRateLimiter(host => {
-      const setting = this.hosts.get(normalizeClockHost(host))?.setting;
-      if (setting === undefined) return undefined;
+      const { setting } = this.hosts.get(normalizeClockHost(host)) as HostState;
       return {
         baseDelayMs: Math.max(PACE.startMs, setting.floorMs),
         minDelayMs: setting.floorMs,

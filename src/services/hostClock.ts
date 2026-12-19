@@ -610,7 +610,8 @@ export class HostClock {
     if (this.pace?.covers(key)) {
       // U2: the floor this send was settled with (a send no clock held: the store's floor), and the gap it
       // needed from the previous one, the larger of the two floors (HostClock.after).
-      const applied = this.settledFloors.get(key) ?? this.floorSource?.(key) ?? 0;
+      // isStoreHost above: the floor source is bound and knows the host.
+      const applied = this.settledFloors.get(key) ?? ((this.floorSource as HostFloorSource)(key) as number);
       this.settledFloors.delete(key);
       send.neededMs = Math.max(applied, log.at(-1)?.floorMs ?? 0);
       send.floorMs = applied;
