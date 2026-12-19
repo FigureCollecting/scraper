@@ -43,7 +43,7 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import * as fs from 'fs';
 import * as path from 'path';
-import { normalizeHost } from './challengeCooldown.js';
+import { MAX_SAVED_REFUSALS, normalizeHost } from './challengeCooldown.js';
 import { sanitizeForLog } from '../utils/security.js';
 import type { QueuePriority, ItemStatus } from './scrapeQueue.js';
 import { isQueueLane, type HostLaneRow, type QueueLane } from './queueLane.js';
@@ -175,6 +175,8 @@ export interface RestoredQueue {
   cooldowns: PersistedCooldown[];
   /** SCRAPE_HOST_PAUSE pauses still open, from their own table. Absent when none. */
   pauses?: PersistedCooldown[];
+  /** Hosts that owe one trial send after a stop (ChallengeCooldown.requireTrial). Absent when none. */
+  trials?: string[];
   /** Each host's run of plain 429s (ChallengeCooldown.pauseFor429), open pause or not. Absent when none. */
   refusals?: { host: string; count: number }[];
 }
@@ -290,6 +292,8 @@ export interface ScrapeQueueStore {
   /** A pause, in `host_pauses`: a table an older build never reads, so to it a pause is no stop. */
   savePause(entry: PersistedCooldown): void;
   removePause(host: string): void;
+  /** Keep (true) or drop (false) a host's owed trial after a stop, in `host_trials`. */
+  saveTrial(host: string, owed: boolean): void;
   /** Keep a host's run of plain 429s; 0 drops it. */
   saveRefusals(host: string, count: number): void;
   /** Startup reconciliation. Also flips expired leases to pending and drops expired cooldowns. */
@@ -303,6 +307,19 @@ export interface ScrapeQueueStore {
 // ============================================================================
 // Schema
 // ============================================================================
+
+/**
+ * Which saved pause, refusal and trial rows are readable. SQLite keeps any value in any column, and a
+ * count past 2^53 throws when read, so rows are filtered in SQL: a host that is non-empty text, whole-number
+ * times, a count from 1 to MAX_SAVED_REFUSALS. Anything else is skipped and counted (UNREADABLE_ROWS).
+ */
+const VALID_PAUSE = "typeof(host) = 'text' AND host <> '' AND typeof(until) = 'integer' AND typeof(opened_at) = 'integer' AND typeof(reason) = 'text'";
+const VALID_REFUSAL = `typeof(host) = 'text' AND host <> '' AND typeof(count) = 'integer' AND count BETWEEN 1 AND ${MAX_SAVED_REFUSALS}`;
+const VALID_TRIAL = "typeof(host) = 'text' AND host <> ''";
+const UNREADABLE_ROWS = `SELECT
+  (SELECT count(*) FROM host_pauses WHERE NOT (${VALID_PAUSE}))
+  + (SELECT count(*) FROM host_refusals WHERE NOT (${VALID_REFUSAL}))
+  + (SELECT count(*) FROM host_trials WHERE NOT (${VALID_TRIAL})) AS n`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS queue_items (
@@ -332,6 +349,10 @@ CREATE TABLE IF NOT EXISTS host_pauses (
   until     INTEGER NOT NULL,
   reason    TEXT NOT NULL,
   opened_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS host_trials (
+  -- One row per host owing a trial send after a stop (SCRAPE_HOST_PAUSE).
+  host TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS host_refusals (
   host  TEXT PRIMARY KEY,
@@ -655,13 +676,17 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
        ON CONFLICT(host) DO UPDATE SET until = excluded.until, reason = excluded.reason, opened_at = excluded.opened_at`
     ),
     removePause: db.prepare('DELETE FROM host_pauses WHERE host = ?'),
-    selPauses: db.prepare('SELECT * FROM host_pauses WHERE until > ?'),
+    selPauses: db.prepare(`SELECT * FROM host_pauses WHERE ${VALID_PAUSE} AND until > ?`),
+    saveTrial: db.prepare('INSERT OR IGNORE INTO host_trials (host) VALUES (?)'),
+    removeTrial: db.prepare('DELETE FROM host_trials WHERE host = ?'),
+    selTrials: db.prepare(`SELECT host FROM host_trials WHERE ${VALID_TRIAL}`),
+    countUnreadable: db.prepare(UNREADABLE_ROWS),
     dropExpiredPauses: db.prepare('DELETE FROM host_pauses WHERE until <= ?'),
     saveRefusals: db.prepare(
       `INSERT INTO host_refusals (host, count) VALUES (?,?) ON CONFLICT(host) DO UPDATE SET count = excluded.count`
     ),
     removeRefusals: db.prepare('DELETE FROM host_refusals WHERE host = ?'),
-    selRefusals: db.prepare('SELECT host, count FROM host_refusals'),
+    selRefusals: db.prepare(`SELECT host, count FROM host_refusals WHERE ${VALID_REFUSAL}`),
     hasKey: db.prepare('SELECT 1 AS hit FROM queue_items WHERE mfc_id = ? LIMIT 1'),
     selKey: db.prepare('SELECT * FROM queue_items WHERE mfc_id = ? ORDER BY enqueued_at ASC LIMIT 1'),
     setPriority: db.prepare('UPDATE queue_items SET priority = ?, class_entered_at = COALESCE(?, class_entered_at) WHERE id = ?'),
@@ -945,6 +970,11 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
       write(() => stmt.removePause.run(normalizeHost(host)));
     },
 
+    saveTrial(host: string, owed: boolean): void {
+      const key = normalizeHost(host);
+      write(() => (owed ? stmt.saveTrial.run(key) : stmt.removeTrial.run(key)));
+    },
+
     saveRefusals(host: string, count: number): void {
       const key = normalizeHost(host);
       write(() => (count > 0 ? stmt.saveRefusals.run(key, count) : stmt.removeRefusals.run(key)));
@@ -985,8 +1015,13 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
         );
         write(() => stmt.dropExpiredPauses.run(now));
         const refusals = (stmt.selRefusals.all() as unknown as Array<{ host: string; count: number }>).map((r) => ({ host: r.host, count: r.count }));
+        const trials = (stmt.selTrials.all() as unknown as Array<{ host: string }>).map((t) => t.host);
+        // A corrupt or hand-edited row is skipped, never thrown on: a throw here would keep the queue offline.
+        const unreadable = read(() => Number((stmt.countUnreadable.get() as unknown as { n: number }).n), 0);
+        if (unreadable > 0) console.warn(`[QUEUE STORE] skipped ${unreadable} unreadable saved pause row(s)`);
 
         return {
+          ...(trials.length > 0 ? { trials } : {}),
           ...(pauses.length > 0 ? { pauses } : {}),
           ...(refusals.length > 0 ? { refusals } : {}),
           pending: pendingRows.map(toItem),
@@ -1071,6 +1106,7 @@ export function createMemoryQueueStore(
     removeCooldown: () => {},
     savePause: () => {},
     removePause: () => {},
+    saveTrial: () => {},
     saveRefusals: () => {},
     restore: () => ({ pending: [], leasedExpired: [], stillLeased: 0, parked: 0, cooldowns: [] }),
     counts: () => ({ ...NO_COUNTS }),
@@ -1167,6 +1203,7 @@ function salvage(
   let cooldowns: Array<{ host: string; until: number; reason: string; opened_at: number }> = [];
   let pauses: typeof cooldowns = [];
   let refusals: Array<{ host: string; count: number }> = [];
+  let trials: Array<{ host: string }> = [];
   try {
     const old = new DatabaseSync(quarantinedPath, { readOnly: true });
     try {
@@ -1181,8 +1218,9 @@ function salvage(
         }
       };
       cooldowns = optional('SELECT * FROM host_cooldowns', cooldowns);
-      pauses = optional('SELECT * FROM host_pauses', pauses);
-      refusals = optional('SELECT host, count FROM host_refusals', refusals);
+      pauses = optional(`SELECT * FROM host_pauses WHERE ${VALID_PAUSE}`, pauses);
+      refusals = optional(`SELECT host, count FROM host_refusals WHERE ${VALID_REFUSAL}`, refusals);
+      trials = optional(`SELECT host FROM host_trials WHERE ${VALID_TRIAL}`, trials);
     } finally {
       old.close();
     }
@@ -1200,6 +1238,7 @@ function salvage(
     }
     for (const p of pauses) into.savePause({ host: p.host, until: p.until, reason: p.reason, openedAt: p.opened_at });
     for (const r of refusals) into.saveRefusals(r.host, r.count);
+    for (const t of trials) into.saveTrial(t.host, true);
   });
   const after = into.counts();
   const carried = after.pending + after.leased + after.parked;

@@ -11,7 +11,7 @@ import type { ExtractionRuleset, SearchFetch, StoreCapabilities } from '@figurec
 import { ChallengeCooldown } from '../../services/challengeCooldown';
 import type { FetchFailureReport } from '../../services/failureReporter';
 import { createExtractionRegistry } from '../../services/extractionRegistry';
-import { HostClock, parseHostClockScope } from '../../services/hostClock';
+import { HostClock, parseHostClockScope, type HostClockOptions } from '../../services/hostClock';
 import type { ScrapeQueueStore } from '../../services/queueStore';
 import { ScrapeQueue } from '../../services/scrapeQueue';
 import { okWriteStats } from './ingestWriteStats';
@@ -116,6 +116,8 @@ export interface RigOptions {
   store?: ScrapeQueueStore;
   cooldown?: ChallengeCooldown;
   clockScope?: string;
+  /** The shared clock's options, e.g. a seeded jitter. */
+  clockOptions?: HostClockOptions;
 }
 
 export function makeRig(options: RigOptions = {}): Rig {
@@ -125,7 +127,7 @@ export function makeRig(options: RigOptions = {}): Rig {
   const reports: FetchFailureReport[] = [];
   const cooldown = options.cooldown ?? new ChallengeCooldown({ now: () => Date.now(), windowMs: 30 * MIN });
   const scope = options.clockScope ?? MFC;
-  const clock = new HostClock(parseHostClockScope(scope), scope);
+  const clock = new HostClock(parseHostClockScope(scope), scope, options.clockOptions);
   const transport = async (url: string): Promise<any> => {
     const n = sends.length;
     sends.push({ at: Date.now() - T0, url });

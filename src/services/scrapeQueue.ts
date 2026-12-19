@@ -883,7 +883,9 @@ export class ScrapeQueue {
     for (const row of restored.leasedExpired) if (this.adoptPersisted(row, true)) leasedExpired++;
     const cooldowns =
       restored.cooldowns.length > 0 ? this.getChallengeCooldownStore().restore(restored.cooldowns) : 0;
-    if (restored.pauses || restored.refusals) this.getChallengeCooldownStore().restorePauses(restored.pauses ?? [], restored.refusals);
+    if (restored.pauses || restored.refusals || restored.trials) {
+      this.getChallengeCooldownStore().restorePauses(restored.pauses ?? [], restored.refusals, restored.trials);
+    }
 
     this.parkedCount = restored.parked;
     this.storeRestoredAt = new Date(now).toISOString();
@@ -2269,7 +2271,11 @@ export class ScrapeQueue {
       // above and that call are one synchronous step. Should the gate be shut (another caller sent
       // on this clocked host since the dispatch decision), wait the rest and check everything again.
       const wait = this.sendRecordOrWait(host);
-      if (wait === 0) break;
+      if (wait === 0) {
+        // After a stop, one send at a time until a clean page: this one claims the trial, or waits for it.
+        if (host !== undefined && hostPause().covers(host) && !cooldown.claimTrial(host)) throw new HeldBeforeSend();
+        break;
+      }
       await new Promise<void>(resolve => setTimeout(resolve, wait));
     }
     // REV 7 SEND BLOCK (QB-U30b): INVOKE the transport, then record the send at the instant after the
@@ -2725,9 +2731,9 @@ export class ScrapeQueue {
           // A pause host whose window is open: the figure keeps its place. Asked BEFORE acquireHostSlot,
           // which would book a slot for a figure that is not going.
           // An unlisted host is asked only about a pause, so its own cooldown checks are as on base.
-          if (pause.covers(host) ? challengeCooldown.isOpen(host) : challengeCooldown.isPausedOnly(host)) {
+          if (pause.covers(host) ? challengeCooldown.isOpen(host) || challengeCooldown.trialBusy(host) : challengeCooldown.isPausedOnly(host)) {
             hostPacedCount++;
-            minHostWaitMs = Math.min(minHostWaitMs, challengeCooldown.remaining(host), HELD_RECHECK_MS);
+            minHostWaitMs = Math.min(minHostWaitMs, challengeCooldown.remaining(host) || HELD_RECHECK_MS, HELD_RECHECK_MS);
             continue;
           }
           const remaining = this.acquireHostSlot(host, now);

@@ -98,7 +98,7 @@ export interface ClockedSendDeps {
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** The register a pause host is checked against (default: the process register). */
-  cooldown?: Pick<ChallengeCooldown, 'isOpen'>;
+  cooldown?: Pick<ChallengeCooldown, 'isOpen' | 'trialBusy' | 'claimTrial'>;
 }
 
 const realSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -138,7 +138,10 @@ export async function sendOnHostClock<T>(
   const start = now();
   // SCRAPE_HOST_PAUSE: no blocking caller, whether or not it asks for a veto, sends to a held host. Asked
   // before a slot is booked and again in the send block.
-  const held = (): boolean => hostPause().covers(host) && (deps.cooldown ?? getChallengeCooldown()).isOpen(host);
+  // After a stop, one send at a time until a clean answer: the entry only looks, the send block claims.
+  const register = (): NonNullable<ClockedSendDeps['cooldown']> => deps.cooldown ?? getChallengeCooldown();
+  const held = (claim = false): boolean =>
+    hostPause().covers(host) && (register().isOpen(host) || (claim ? !register().claimTrial(host) : register().trialBusy(host)));
   if (held()) return { sent: false, refused: false, reason: HOST_HELD };
   const awaitSent = async (sending: Promise<T>, waitedMs: number): Promise<ClockedSendResult<T>> => {
     try {
@@ -150,6 +153,7 @@ export async function sendOnHostClock<T>(
 
   const role = clock.blockingRole(host, budgetMs, request.minFetchMs);
   if (role !== 'clocked') {
+    if (held(true)) return { sent: false, refused: false, reason: HOST_HELD };
     const sending = invoke(budgetMs);
     const sentAt = now();
     if (role === 'recorded') clock.record(host, sentAt, caller);
@@ -182,7 +186,7 @@ export async function sendOnHostClock<T>(
     const waitedMs = at - start;
     // Never hand the transport a timeout of 0 or less: refused at the gate instead.
     if (budgetMs !== undefined && (waitedMs > cap || budgetMs - waitedMs <= 0)) return refuse(at, waitedMs);
-    const reason = request.veto?.() ?? (held() ? HOST_HELD : undefined);
+    const reason = request.veto?.() ?? (held(true) ? HOST_HELD : undefined);
     if (reason !== undefined) return { sent: false, refused: false, reason };
     clock.settle(host, at, floor);
     const sending = invoke(budgetMs === undefined ? undefined : budgetMs - waitedMs);

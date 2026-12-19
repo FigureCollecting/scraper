@@ -1544,10 +1544,12 @@ See `.env.example` for complete configuration template.
 - `SCRAPE_HOST_PAUSE`: Hosts whose refusals are handled properly, as a comma list in `SCRAPE_HOST_CLOCK`'s grammar (e.g. `myfigurecollection.net`)
   - A plain 429 pauses every request to that host for its `Retry-After` (seconds or an HTTP date, kept between 60 s and 30 min; unreadable or absent → 60 s)
   - It only ever adds waiting: every failure still raises the global rate-limit delay exactly as it does with this unset, for this host's failures too
-  - Each further 429 with no clean page (a 200) in between doubles the pause: 60 s, 2 min, 4 min, up to 30 min, or `Retry-After` when that is longer. Neither time nor a restart ends the run
+  - Each further 429 doubles the pause: 60 s, 2 min, 4 min, up to 30 min, or `Retry-After` when that is longer. Only 20 clean pages (200s) in a row end the run; neither time nor a restart does
+  - A figure that gets a 429 spends one attempt, as before: keeping it without one could retry it for ever and starve the host
   - Turning this off during a pause does not cancel it: the rest of the pause (30 min at most) still applies, and the items queued meanwhile wait for it. Pauses are saved in their own table, which a build without this setting never reads
   - A Cloudflare page, a `cf-mitigated: challenge` header or a plain 403 is a bot check: the item fails once, no follow-up is sent, and the cooldown above opens. A plain 403 on an image does not count
   - During either, the host's queued items keep their place and their attempts; none is failed
+  - When a bot-check stop ends, one request goes first, whoever sends it (a figure, a list page, an image). The next waits for its answer, and the rest are released only after a clean page. A fresh bot check opens the next, doubled stop. This survives a restart
   - Open pauses survive a restart and show on `/health/detailed` as `hostPauses`, never as a cooldown. Each answer is logged as one `[ANSWER]` line
   - `hostClock.hosts[].answers` on `/health/detailed` counts answers by status for every store, whatever this is set to; an image's answer is counted on a listed host only
   - Unset or `off` (default) → no host, and nothing changes

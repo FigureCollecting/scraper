@@ -100,6 +100,18 @@ export const PAUSE_REASON_PREFIX = 'pause:';
 const FIRST_PAUSE_MS = 60_000;
 const MAX_PAUSE_MS = 30 * 60_000;
 
+/** Clean pages in a row that end a run of 429s: one clean page between two 429s is how a rate limit looks. U2's 20. */
+export const CLEAN_PAGES_TO_END_RUN = 20;
+
+/**
+ * How long a trial send keeps the host to itself when its answer never reaches a decision (a transport
+ * error, a timeout): the longest fetch budget there is (IMPIT_TIMEOUT's ceiling).
+ */
+export const TRIAL_LEASE_MS = 120_000;
+
+/** A saved count outside 1..this is a corrupt row. */
+export const MAX_SAVED_REFUSALS = 1000;
+
 /** Host key normalization — lowercase, trimmed, `www.` stripped (matches ProfileRegistry). */
 export function normalizeHost(host: string): string {
   return host.trim().toLowerCase().replace(/^www\./, '');
@@ -184,6 +196,8 @@ export interface CooldownPersistence {
   removePause?(host: string): void;
   /** Keep a host's run of plain 429s (0 = over). Apart from its pause, which can lapse before the run ends. */
   saveRefusals?(host: string, count: number): void;
+  /** Keep (true) or drop (false) a host's owed trial after a stop. */
+  saveTrial?(host: string, owed: boolean): void;
 }
 
 export interface ChallengeCooldownOptions {
@@ -232,6 +246,10 @@ export class ChallengeCooldown {
   private readonly holds = new Map<string, CooldownEntry>();
   /** Per-host run of plain 429s with no clean page in between: each one doubles the pause ({@link pauseFor429}). */
   private readonly refusals = new Map<string, number>();
+  /** Clean pages in a row since a host's last 429 (endRefusals). */
+  private readonly cleanRuns = new Map<string, number>();
+  /** Hosts owing a trial after a stop, to the end of the trial send's lease (0 = none out). */
+  private readonly trials = new Map<string, number>();
   private readonly now: () => number;
   private readonly windowMs: number;
   private readonly maxWindowMs: number;
@@ -365,27 +383,90 @@ export class ChallengeCooldown {
    */
   pauseFor429(host: string, askedMs: number, reason: string): void {
     const key = normalizeHost(host);
-    const count = (this.refusals.get(key) ?? 0) + 1;
+    const before = this.refusals.get(key) ?? 0;
+    // A count that is not a whole number in range (it cannot be, after restorePauses) starts a new run.
+    const count = (Number.isSafeInteger(before) && before > 0 && before <= MAX_SAVED_REFUSALS ? before : 0) + 1;
     this.refusals.set(key, count);
+    this.cleanRuns.delete(key);
     this.persist((p) => p.saveRefusals?.(key, count));
     const step = Math.min(MAX_PAUSE_MS, FIRST_PAUSE_MS * 2 ** Math.min(count - 1, 10));
     this.hold(key, Math.max(askedMs, step), reason);
   }
 
-  /** A clean page ends `host`'s run of 429s, unless the host is closed: that page was sent before the 429. */
+  /**
+   * One more clean page from `host`. {@link CLEAN_PAGES_TO_END_RUN} in a row end its run of 429s; a 429
+   * starts the count again. A page landing while the host is closed was sent before the 429: not counted.
+   * The count is not saved: a restart asks for a whole new string, which leans slower.
+   */
   endRefusals(host: string): void {
     const key = normalizeHost(host);
     if (!this.refusals.has(key) || this.isOpen(key)) return;
+    const clean = (this.cleanRuns.get(key) ?? 0) + 1;
+    if (clean < CLEAN_PAGES_TO_END_RUN) {
+      this.cleanRuns.set(key, clean);
+      return;
+    }
+    this.cleanRuns.delete(key);
     this.refusals.delete(key);
     this.persist((p) => p.saveRefusals?.(key, 0));
   }
 
   /**
-   * Take over the pauses and the runs of 429s a previous process saved (startup). A lapsed pause is
-   * skipped and a pause ends 30 min from now at the latest, whatever its row says. Nothing is written
+   * ONE FIRST after a stop (SCRAPE_HOST_PAUSE). From the stop's opening until a clean page, the host owes a
+   * trial: once the window ends, one send at a time, each one waiting for the answer of the last, until one
+   * is clean. A fresh bot check on the trial opens the next stop, doubled by the streak as before. Saved.
+   */
+  requireTrial(host: string): void {
+    const key = normalizeHost(host);
+    const known = this.trials.has(key);
+    this.trials.set(key, 0);
+    if (!known) this.persist((p) => p.saveTrial?.(key, true));
+  }
+
+  /** Whether a trial send to `host` is out, so nothing else may go (read only). */
+  trialBusy(host: string): boolean {
+    const leaseUntil = this.trials.get(normalizeHost(host));
+    return leaseUntil !== undefined && leaseUntil > this.now();
+  }
+
+  /**
+   * At the instant of a send to `host`: true if it may go. With a trial owed, the first send claims it and
+   * every other send is refused until its answer settles it ({@link settleTrial}) or its lease runs out.
+   */
+  claimTrial(host: string): boolean {
+    const key = normalizeHost(host);
+    const leaseUntil = this.trials.get(key);
+    if (leaseUntil === undefined) return true;
+    const now = this.now();
+    if (leaseUntil > now) return false;
+    this.trials.set(key, now + TRIAL_LEASE_MS);
+    return true;
+  }
+
+  /** An answer from `host` was decided: whatever it was, the trial send is over (the next one may go). */
+  settleTrial(host: string): void {
+    const key = normalizeHost(host);
+    if (this.trials.has(key)) this.trials.set(key, 0);
+  }
+
+  /** A clean page from `host` ends its trial, unless the host is closed (the page was sent before the stop). */
+  endTrial(host: string): void {
+    const key = normalizeHost(host);
+    if (!this.trials.has(key) || this.isOpen(key)) return;
+    this.trials.delete(key);
+    this.persist((p) => p.saveTrial?.(key, false));
+  }
+
+  /**
+   * Take over the pauses, the runs of 429s and the trials a previous process saved (startup). A lapsed pause
+   * is skipped and a pause ends 30 min from now at the latest, whatever its row says. Nothing is written
    * back. Returns how many pauses were loaded.
    */
-  restorePauses(pauses: readonly CooldownEntry[], refusals: readonly { host: string; count: number }[] = []): number {
+  restorePauses(
+    pauses: readonly CooldownEntry[],
+    refusals: readonly { host: string; count: number }[] = [],
+    trials: readonly string[] = [],
+  ): number {
     const now = this.now();
     let loaded = 0;
     for (const pause of pauses) {
@@ -394,7 +475,9 @@ export class ChallengeCooldown {
       this.holds.set(key, { ...pause, host: key, until: Math.min(pause.until, now + MAX_PAUSE_MS) });
       loaded++;
     }
+    // The store reads only valid counts, and pauseFor429 starts a new run from any other.
     for (const { host, count } of refusals) this.refusals.set(normalizeHost(host), count);
+    for (const host of trials) this.trials.set(normalizeHost(host), 0);
     return loaded;
   }
 

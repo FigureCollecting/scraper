@@ -78,6 +78,9 @@ export interface ImageBytesPacingDeps {
  * do. A plain 403 closes nothing: on an image it is a hotlink guard or an expired url (imageBytes), and
  * the host's next page says so if it was more. Any other host is untouched.
  */
+/** A SCRAPE_HOST_PAUSE host owes a trial after a stop and another send has it: nothing fetched. */
+const TRIAL_OUT = (host: string): ImageBytesResult => ({ ok: false, reason: 'refused', detail: `${host} is answering one trial request after a bot check; this image waits` });
+
 function settleImageAnswer(url: string, host: string, result: ImageBytesResult, answer: AnswerTracker, gate: ChallengeCooldown): void {
   const { status, reason, signals } = result as Partial<ImageBytesFailure>;
   if (reason === 'timeout') answer.failed(new Error('timeout'));
@@ -169,6 +172,7 @@ export function paceImageBytesByHost(
         if (cooling > 0) {
           return { refused: { ok: false, reason: 'refused', detail: `${host} began cooling from a Cloudflare challenge while this image waited; another ${Math.ceil(cooling / 1000)}s` } };
         }
+        if (hostPause().covers(host) && !(deps.gate ?? getChallengeCooldown()).claimTrial(host)) return { refused: TRIAL_OUT(host) };
         limiter.recordDispatch(host, at);
         hostClock.settle(host, at, floor);
         const sent = fetcher(url, options);
@@ -192,9 +196,12 @@ export function paceImageBytesByHost(
     if (cooling > 0) {
       return { ok: false, reason: 'refused', detail: `${host} is cooling from a Cloudflare challenge for another ${Math.ceil(cooling / 1000)}s` };
     }
-    const floor = hostClock.floorFor(host);
-    const answer = trackAnswer({ clock: { noteAnswer: (...noted) => hostClock.noteAnswer?.(...noted) }, url, caller: 'image', now });
     const paused = hostPause().covers(host);
+    // After a stop, one send at a time until a clean page: an image never takes a trial already out.
+    if (paused && (deps.gate ?? getChallengeCooldown()).trialBusy(host)) return TRIAL_OUT(host);
+    const floor = hostClock.floorFor(host);
+    if (paused && floor === undefined && !(deps.gate ?? getChallengeCooldown()).claimTrial(host)) return TRIAL_OUT(host);
+    const answer = trackAnswer({ clock: { noteAnswer: (...noted) => hostClock.noteAnswer?.(...noted) }, url, caller: 'image', now });
     let result: ImageBytesResult;
     try {
       if (floor === undefined) {

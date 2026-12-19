@@ -174,11 +174,14 @@ describe('each further 429 without a clean page doubles the pause, up to 30 minu
     expect(pausesOf(rig)).toEqual([90_000, 120_000, 900_000]);
   });
 
-  it('a clean page ends the run; a 404 or a 500 does not', async () => {
-    const rig = rigOf({ answer: script({ 0: tooMany(), 1: { status: 404, body: 'gone' }, 2: { status: 500, body: 'x' }, 3: tooMany(), 4: CLEAN, 5: tooMany() }) });
-    for (let i = 1; i <= 8; i++) rig.enqueue(itemUrl(i));
-    await advance(10 * MIN);
-    expect(pausesOf(rig).slice(0, 6)).toEqual([60_000, 6000, 6000, 120_000, 6000, 60_000]);
+  it('20 clean pages in a row end the run; 19, a 404 or a 500 do not', async () => {
+    // Sends: 429; 404, 500; 429; 19 clean; 429; 20 clean; 429.
+    const refused = new Set([0, 3, 23, 44]);
+    const rig = rigOf({ answer: (_url, n) => (refused.has(n) ? tooMany() : n === 1 ? { status: 404, body: 'gone' } : n === 2 ? { status: 500, body: 'x' } : CLEAN) });
+    for (let i = 1; i <= 50; i++) rig.enqueue(itemUrl(i), { maxRetries: 1 });
+    await advance(40 * MIN);
+    const gaps = pausesOf(rig);
+    expect([gaps[0], gaps[3], gaps[23], gaps[44]]).toEqual([60_000, 120_000, 240_000, 60_000]);
   });
 
   it('time does not end the run', async () => {
@@ -202,15 +205,15 @@ describe('each further 429 without a clean page doubles the pause, up to 30 minu
     expect(pausesOf(rig).slice(1)).toEqual([60_000, 120_000]);
   });
 
-  it.each([['during the pause', 0], ['long after it', 20 * MIN]])('a restart %s does not end the run, and a clean page ends it on disk too', async (_when, away) => {
+  it.each([['during the pause', 0], ['long after it', 20 * MIN]])('a restart %s does not end the run, and 20 clean pages end it on disk too', async (_when, away) => {
     const dir = tmp();
-    const restart = async (answer: Answer, id: number) => {
+    const restart = async (answer: Answer, id: number, count = 1) => {
       const store = storeIn(dir);
       const rig = rigOf({ store, answer: () => answer });
       rig.queue.restoreFromStore(Date.now());
-      rig.enqueue(itemUrl(id), { maxRetries: 1 });
+      for (let i = 0; i < count; i++) rig.enqueue(itemUrl(id + i), { maxRetries: 1 });
       const before = Date.now();
-      await advanceUntil(() => rig.sends.length === 1, 30 * MIN, 1000);
+      await advanceUntil(() => rig.sends.length === count, 30 * MIN, 1000);
       await advance(1000);
       const left = rig.cooldown.remaining(MFC);
       rig.queue.stop();
@@ -221,8 +224,10 @@ describe('each further 429 without a clean page doubles the pause, up to 30 minu
     expect(await restart(tooMany(), 1)).toBe(1);
     expect(await restart(tooMany(), 2)).toBe(2);
     expect(await restart(tooMany(), 3)).toBe(4);
-    expect(await restart(CLEAN, 4)).toBe(0);
-    expect(await restart(tooMany(), 5)).toBe(1);
+    expect(await restart(CLEAN, 4, 19)).toBe(0);
+    expect(await restart(tooMany(), 30)).toBe(8); // 19 clean pages did not end it
+    expect(await restart(CLEAN, 40, 20)).toBe(0);
+    expect(await restart(tooMany(), 70)).toBe(1);
   });
 
   it('a queue file moved aside and salvaged hands over the run and the pause', () => {
@@ -230,12 +235,13 @@ describe('each further 429 without a clean page doubles the pause, up to 30 minu
     const first = storeIn(dir);
     first.saveRefusals(MFC, 3);
     first.savePause({ host: MFC, until: T0 + 5 * MIN, reason: 'pause: HTTP 429', openedAt: T0 });
+    first.saveTrial(MFC, true);
     first.close();
     fs.chmodSync(path.join(dir, QUEUE_DB_FILE), 0o444); // the first open fails on a write
     const salvaged = createQueueStore({ dir });
     stores.push(salvaged);
     expect(salvaged.reason).toBe('open_failed_recovered');
-    expect(salvaged.restore(T0)).toMatchObject({ refusals: [{ host: MFC, count: 3 }], pauses: [{ host: MFC, until: T0 + 5 * MIN }] });
+    expect(salvaged.restore(T0)).toMatchObject({ refusals: [{ host: MFC, count: 3 }], pauses: [{ host: MFC, until: T0 + 5 * MIN }], trials: [MFC] });
   });
 
   it('a restart drops a lapsed pause row, keeps an open one, and an older file without the tables loses nothing', () => {
@@ -580,6 +586,247 @@ describe('U1-9: a restart keeps the rest of the window', () => {
     after.restore(restored.cooldowns);
     after.restorePauses(restored.pauses ?? []);
     expect([after.isStopped(MFC), after.remaining(MFC)]).toEqual([true, 29 * MIN]);
+  });
+});
+
+describe('one first after a stop (ruling 12-19): one send, and the rest only after its clean answer', () => {
+  /** A main-host image fetch on the rig's clock and register. */
+  const imagesOf = (rig: Rig) => paceImageBytesByHost(async url => {
+    await rig.transport(url);
+    return { ok: true, bytes: Buffer.from('x'), contentType: 'image/png', status: 200, finalUrl: url, headers: {} } as any;
+  }, new HostRateLimiter(() => undefined), { cooldown: rig.cooldown, hostClock: rig.clock, gate: rig.cooldown } as any);
+  const LATENCY = 20_000;
+  const isImage = (url: string) => url.includes('image=');
+  const figureSends = (rig: Rig) => rig.sendsTo(MFC).filter(s => !isImage(s.url));
+
+  /** 300 figures; the 1st is a bot check; `after(n)` answers the n-th figure send after the stop. */
+  const stopped = async (after: (n: number) => Answer, options: RigOptions = {}) => {
+    let n = -1;
+    let stoppedYet = false;
+    const rig = rigOf({ latencyMs: LATENCY, ...options, answer: url => {
+      if (isImage(url)) return CLEAN;
+      if (!stoppedYet) { stoppedYet = true; return { status: 200, body: CLOUDFLARE }; }
+      n++;
+      return after(n);
+    } });
+    for (let i = 1; i <= 300; i++) rig.enqueue(itemUrl(i));
+    await advance(LATENCY + 1000, 1000);
+    expect(rig.cooldown.isStopped(MFC)).toBe(true);
+    return rig;
+  };
+  /** Ask for an image every 2 s for `ms`. */
+  const tryImages = async (rig: Rig, ms: number) => {
+    const images = imagesOf(rig);
+    for (let t = 0; t < ms; t += 2000) { void images(`https://${MFC}/?image=${Date.now()}`); await advance(2000, 500); }
+  };
+
+  it('(a) 300 held figures: one send at the window\'s end, the rest only after its clean answer, never under the floor, never above the switch-off rate', async () => {
+    const rig = await stopped(() => CLEAN);
+    const stopAt = rig.sends[0].at;
+    await advance(30 * MIN - 2 * LATENCY, 5000);
+    expect(rig.sendsTo(MFC)).toHaveLength(1);
+    await tryImages(rig, 3 * LATENCY + 10_000);
+    const first = figureSends(rig)[1];
+    expect(first.at).toBeGreaterThanOrEqual(stopAt + 30 * MIN);
+    // Nothing else, images included, between the trial send and its answer.
+    expect(rig.sendsTo(MFC).filter(s => s.at > first.at && s.at < first.at + LATENCY)).toEqual([]);
+    expect(rig.sendsTo(MFC).filter(s => s.at >= first.at + LATENCY).length).toBeGreaterThan(0);
+    await advance(60 * MIN, 10_000);
+    const gaps = gapsOf(rig.sendsTo(MFC));
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(6000);
+    // The switch-off rate with the same 300 figures and no refusal.
+    process.env.SCRAPE_HOST_PAUSE = 'off';
+    jest.setSystemTime(T0);
+    const clean = rigOf({ latencyMs: LATENCY });
+    for (let i = 1; i <= 300; i++) clean.enqueue(itemUrl(i));
+    await advance(60 * MIN, 10_000);
+    const inAnHour = (sends: Array<{ at: number }>, from: number) => sends.filter(s => s.at >= from && s.at < from + 60 * MIN).length;
+    expect(inAnHour(figureSends(rig), first.at)).toBeLessThanOrEqual(inAnHour(figureSends(clean), 0));
+  });
+
+  it('(a) a trial answered 404 or a timeout releases one more trial, not the rest; images wait for a clean 200', async () => {
+    const rig = await stopped(n => (n === 0 ? { status: 404, body: 'gone' } : CLEAN));
+    await advance(30 * MIN - LATENCY, 5000);
+    const images = imagesOf(rig);
+    await advanceUntil(() => figureSends(rig).length === 2, 5 * MIN, 1000);
+    const trial = figureSends(rig)[1].at;
+    void images(`https://${MFC}/?image=during-404`);
+    await advanceUntil(() => figureSends(rig).length === 3, 5 * MIN, 1000);
+    const second = figureSends(rig)[2].at;
+    expect(second).toBeGreaterThanOrEqual(trial + LATENCY);
+    expect(rig.sendsTo(MFC).filter(s => isImage(s.url) && s.at < second + LATENCY)).toEqual([]);
+    await advance(LATENCY + 5000, 1000);
+    await tryImages(rig, 20_000);
+    expect(rig.sendsTo(MFC).some(s => isImage(s.url))).toBe(true);
+  });
+
+  it('(b) the first figure challenged again: no second send until the doubled window ends, then one first again', async () => {
+    const rig = await stopped(n => (n === 0 ? { status: 200, body: CLOUDFLARE } : CLEAN));
+    await advanceUntil(() => figureSends(rig).length === 2, 31 * MIN, 1000);
+    const again = figureSends(rig)[1].at;
+    await advance(LATENCY + 1000, 1000);
+    expect(rig.cooldown.streak(MFC)).toBe(2);
+    await tryImages(rig, 59 * MIN);
+    expect(rig.sendsTo(MFC).filter(s => s.at > again)).toEqual([]);
+    await advanceUntil(() => figureSends(rig).length === 3, 5 * MIN, 1000);
+    const third = figureSends(rig)[2].at;
+    expect(third).toBeGreaterThanOrEqual(again + 60 * MIN);
+    expect(rig.sendsTo(MFC).filter(s => s.at > third && s.at < third + LATENCY)).toEqual([]);
+  });
+
+  it.each([['during the stop', 10 * MIN], ['after its window, before a clean answer', 31 * MIN]])('(c) a restart %s keeps one first', async (_when, at) => {
+    const dir = tmp();
+    const store = storeIn(dir);
+    const before = await stopped(() => CLEAN, { store });
+    const stopAt = before.sends[0].at;
+    before.queue.stop();
+    before.queue.clear();
+    store.close();
+    jest.setSystemTime(T0 + stopAt + at);
+    const after = rigOf({ store: storeIn(dir), latencyMs: LATENCY });
+    after.queue.restoreFromStore(Date.now());
+    for (let i = 1; i <= 50; i++) after.enqueue(itemUrl(i));
+    const images = imagesOf(after);
+    await advanceUntil(() => after.sends.length === 1, 30 * MIN, 1000);
+    const first = after.sends[0];
+    expect(isImage(first.url)).toBe(false);
+    expect(first.at).toBeGreaterThanOrEqual(stopAt + 30 * MIN);
+    void images(`https://${MFC}/?image=during-trial`);
+    await advance(LATENCY - 1000, 1000);
+    expect(after.sends).toHaveLength(1);
+  });
+});
+
+describe('one first, every caller: whoever sends first after the window holds the host until its answer', () => {
+  const imagesOf = (rig: Rig) => paceImageBytesByHost(async url => {
+    await rig.transport(url);
+    return { ok: true, bytes: Buffer.from('x'), contentType: 'image/png', status: 200, finalUrl: url, headers: {} } as any;
+  }, new HostRateLimiter(() => undefined), { cooldown: rig.cooldown, hostClock: rig.clock, gate: rig.cooldown } as any);
+  const LATENCY = 20_000;
+  /** A rig whose stop on MFC has just ended, with a trial owed. */
+  const afterStop = async () => {
+    const rig = rigOf({ latencyMs: LATENCY });
+    rig.cooldown.open(MFC, 'bot check');
+    rig.cooldown.requireTrial(MFC);
+    await advance(30 * MIN + 1000);
+    return rig;
+  };
+
+  it('a list page goes first: an image due 6 s later is refused, and so is one asked meanwhile, at once', async () => {
+    const rig = await afterStop();
+    const listing = catalogOf(rig).catalog('mfc', 1);
+    const images = imagesOf(rig);
+    const raced = images(`https://${MFC}/?image=raced`);
+    await advance(10_000, 500);
+    expect(rig.sends.map(s => s.url)).toEqual([expect.stringContaining('mode=browse')]);
+    expect(await raced).toMatchObject({ ok: false, detail: expect.stringContaining('one trial request') });
+    let settled = false;
+    void images(`https://${MFC}/?image=asked`).then(() => { settled = true; });
+    await Promise.resolve(); await Promise.resolve();
+    expect(settled).toBe(true); // refused before waiting for a slot of its own
+    await advance(LATENCY, 1000);
+    await listing;
+  });
+
+  it('an image goes first: a list page asked during its answer is held, and a figure is not dispatched until the image is answered', async () => {
+    const rig = await afterStop();
+    const images = imagesOf(rig);
+    const first = images(`https://${MFC}/?image=first`);
+    await advanceUntil(() => rig.sends.length === 1, 10_000, 100);
+    const listing = catalogOf(rig).catalog('mfc', 1);
+    const putBack = jest.spyOn(rig.queue as any, 'addToQueue');
+    rig.enqueue(itemUrl(1));
+    await advance(10_000, 500);
+    expect(rig.sends.map(s => s.url)).toEqual([`https://${MFC}/?image=first`]);
+    expect(await listing).toMatchObject({ status: expect.not.stringMatching(/^ok$/) });
+    expect(putBack.mock.calls.filter(call => call[1] === true)).toEqual([]);
+    expect(rig.sends.map(s => s.url)).not.toContain(itemUrl(1));
+    await advance(LATENCY, 1000);
+    expect(await first).toMatchObject({ ok: true });
+    await advance(10_000, 1000);
+    expect(rig.sends.map(s => s.url)).toContain(itemUrl(1));
+  });
+
+  it('two blocking callers on the clock: the first send takes the trial, the second is held', async () => {
+    const rig = await afterStop();
+    const send = (id: number) => sendOnHostClock({ host: MFC, caller: 'fetchBody' }, () => rig.transport(itemUrl(id)), { clock: rig.clock, cooldown: rig.cooldown });
+    const first = send(1);
+    const second = send(2); // its slot is a floor after the first's
+    await advance(10_000, 500);
+    expect(await second).toEqual({ sent: false, refused: false, reason: 'paused' });
+    await advance(LATENCY, 1000);
+    expect(await first).toMatchObject({ sent: true });
+    expect(rig.sends).toHaveLength(1);
+  });
+
+  it('a clean image does not end the trial: two images later, the second still waits for the first', async () => {
+    const rig = await afterStop();
+    const images = imagesOf(rig);
+    await Promise.all([images(`https://${MFC}/?image=1`), advance(LATENCY + 1000, 500)]);
+    const a = images(`https://${MFC}/?image=2`);
+    const b = images(`https://${MFC}/?image=3`);
+    await advance(LATENCY + 10_000, 500);
+    expect([(await a).ok, (await b).ok]).toEqual([true, false]);
+  });
+
+  it('a clean page sent before the stop and landing during it does not end the trial', async () => {
+    const rig = rigOf({ latencyMs: LATENCY });
+    const listing = catalogOf(rig).catalog('mfc', 1);
+    await advance(1000);
+    rig.cooldown.open(MFC, 'bot check');
+    rig.cooldown.requireTrial(MFC);
+    await advance(LATENCY);
+    expect(await listing).toMatchObject({ status: 'ok' });
+    await advance(30 * MIN);
+    const images = imagesOf(rig);
+    const a = images(`https://${MFC}/?image=a`);
+    const b = images(`https://${MFC}/?image=b`);
+    await advance(LATENCY + 10_000, 500);
+    expect([(await a).ok, (await b).ok]).toEqual([true, false]);
+  });
+});
+
+describe('a refused figure spends an attempt (design rule, ruling 12-19)', () => {
+  it('a figure MFC always refuses is given up after its attempts, and the others are read', async () => {
+    const rig = rigOf({ answer: url => (url.endsWith('/item/1') ? tooMany() : CLEAN) });
+    rig.enqueue(itemUrl(1), { priority: 'HOT', maxRetries: 3 });
+    for (let i = 2; i <= 40; i++) rig.enqueue(itemUrl(i));
+    await advance(4 * 60 * MIN, 10_000);
+    expect(rig.sendsTo(MFC).filter(s => s.url.endsWith('/item/1'))).toHaveLength(3);
+    expect(rig.queue.getStats()).toMatchObject({ failed: 1, completed: 39 });
+  });
+});
+
+describe('corrupt saved rows are skipped with one warning, never thrown, and pauses still open', () => {
+  const corrupt = (sql: string[]) => {
+    const dir = tmp();
+    storeIn(dir).close();
+    const db = new DatabaseSync(path.join(dir, QUEUE_DB_FILE));
+    try { for (const s of sql) db.exec(s); } finally { db.close(); }
+    return dir;
+  };
+  it.each<[string, string[]]>([
+    ['a text count', [`INSERT INTO host_refusals VALUES ('${MFC}', 'abc')`]],
+    ['a count of 9e18', [`INSERT INTO host_refusals VALUES ('${MFC}', 9000000000000000000)`]],
+    ['a NULL host', [`INSERT INTO host_refusals VALUES (NULL, 3)`]],
+    ['a count of 0, -5 or 2.5', [`INSERT INTO host_refusals VALUES ('a.test', 0)`, `INSERT INTO host_refusals VALUES ('b.test', -5)`, `INSERT INTO host_refusals VALUES ('c.test', 2.5)`]],
+    ['a pause with a text end, or a NULL host', [`INSERT INTO host_pauses VALUES ('${MFC}', 'soon', 'pause: x', 1)`, `INSERT INTO host_pauses VALUES (NULL, ${T0 + MIN}, 'pause: x', 1)`]],
+    ['a trial with a NULL host', [`INSERT INTO host_trials VALUES (NULL)`]],
+  ])('%s', async (_what, sql) => {
+    const dir = corrupt([...sql, `INSERT INTO host_refusals VALUES ('good.test', 2)`]);
+    const warned = jest.spyOn(console, 'warn');
+    const store = storeIn(dir);
+    const restored = store.restore(Date.now());
+    expect(restored.refusals).toEqual([{ host: 'good.test', count: 2 }]);
+    expect(restored.pauses).toBeUndefined();
+    expect(warned.mock.calls.filter(c => String(c[0]).includes('unreadable')).map(c => String(c[0]))).toEqual([expect.stringMatching(/^\[QUEUE STORE\] skipped \d+ unreadable saved pause row\(s\)$/)]);
+    const rig = rigOf({ store, answer: script({ 0: tooMany() }) });
+    rig.queue.restoreFromStore(Date.now());
+    rig.enqueue(itemUrl(1));
+    rig.enqueue(itemUrl(2));
+    await advance(30_000);
+    expect(rig.sends).toHaveLength(1);
+    expect(rig.cooldown.remaining(MFC)).toBeGreaterThan(20_000);
   });
 });
 

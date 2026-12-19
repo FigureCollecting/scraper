@@ -120,10 +120,13 @@ export function decidePause(
 ): PauseVerdict | undefined {
   const { url, host, lane, status } = fetch;
   if (!hostPause().covers(host)) return undefined;
+  // Any decided answer ends a trial send; only a clean page (observeGate) ends the trial itself.
+  deps.cooldown.settleTrial(host);
   const challenged = fetch.challenge === true || saysBotCheck(fetch.mitigated);
   if (challenged || status === 403) {
     const reason = `${challenged ? 'challenge page' : 'HTTP 403'} via ${lane} transport`;
     deps.cooldown.open(host, reason, challenged ? lane : undefined);
+    deps.cooldown.requireTrial(host);
     markStaleIfStored(deps.store, url, host, lane, reason);
     return 'challenge';
   }
@@ -149,7 +152,10 @@ export function observeGate(
   if (fetch.challenge === true) return 'challenge';
   if (isCleanFetch(fetch)) {
     deps.cooldown.resetGateFailures(fetch.host);
-    if (fetch.status === 200) deps.cooldown.endRefusals(fetch.host);
+    if (fetch.status === 200 && hostPause().covers(fetch.host)) {
+      deps.cooldown.endRefusals(fetch.host);
+      deps.cooldown.endTrial(fetch.host);
+    }
     return 'clean';
   }
   if (!isGateFailure(fetch) || !isGatedHost(deps.store, fetch.url, fetch.searchFetch)) return 'other';
