@@ -1,6 +1,7 @@
 import express from 'express';
 import { scrapeGeneric, BrowserPool } from '../services/genericScraper.js';
 import { sanitizeForLog, sanitizeObjectForLog } from '../utils/security.js';
+import { getChallengeCooldown } from '../services/challengeCooldown.js';
 import { sendOnHostClock, type ClockedSendDeps, type ClockedSendResult } from '../services/hostClockSend.js';
 
 /**
@@ -50,7 +51,8 @@ router.post('/scrape', async (req, res) => {
 
     const sent = await scrapeOnHostClock(url, config);
     if (!sent.sent) {
-      const waitMs = sent.refused ? sent.waitMs : 0;
+      // Not refused by its slot = the host is held (SCRAPE_HOST_PAUSE): the wait is the rest of its window.
+      const waitMs = sent.refused ? sent.waitMs : getChallengeCooldown().remaining(new URL(url).hostname);
       res.set('Retry-After', String(Math.max(1, Math.ceil(waitMs / 1000))));
       return res.status(503).json({
         success: false,

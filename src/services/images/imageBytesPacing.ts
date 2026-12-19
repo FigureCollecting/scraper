@@ -23,8 +23,12 @@
  * applies on top; every host the clock does not cover is paced exactly as before. Every main-host
  * image of a store, clocked or not, is reported to the clock's send-time observer.
  */
-import { getChallengeCooldown } from '../challengeCooldown.js';
+import { getChallengeCooldown, type ChallengeCooldown } from '../challengeCooldown.js';
 import { getHostClock, type HostClock } from '../hostClock.js';
+import { trackAnswer, type AnswerTracker } from '../answerCount.js';
+import { getCfCookieStore } from '../cookieJar.js';
+import { decidePause } from '../gateSignal.js';
+import { hostPause } from '../hostPause.js';
 import type { HostRateLimiter } from '../../driver/hostRateLimiter.js';
 import type { ImageBytesFailure, ImageBytesFetcher, ImageFetchOptions, ImageBytesResult } from './imageBytes.js';
 
@@ -64,7 +68,24 @@ export interface ImageBytesPacingDeps {
   /** Default: the process-wide challenge cooldown register the queue and the lookup fan-out share. */
   cooldown?: ChallengeCooldownLike;
   /** Default: the process-wide host clock the queue's record dispatch books (off unless scoped). */
-  hostClock?: Pick<HostClock, 'floorFor' | 'reserve' | 'msUntilSendable' | 'sendWait' | 'settle' | 'markSent' | 'recordSend'>;
+  hostClock?: Pick<HostClock, 'floorFor' | 'reserve' | 'msUntilSendable' | 'sendWait' | 'settle' | 'markSent' | 'recordSend'> & Partial<Pick<HostClock, 'lastSendWaited' | 'noteAnswer'>>;
+  /** Where a SCRAPE_HOST_PAUSE host's refusal of an image is recorded. Default: the process register. */
+  gate?: ChallengeCooldown;
+}
+
+/**
+ * Count a pause host's image answer and close the host on a 429 or a Cloudflare challenge, as its pages
+ * do. A plain 403 closes nothing: on an image it is a hotlink guard or an expired url (imageBytes), and
+ * the host's next page says so if it was more. Any other host is untouched.
+ */
+function settleImageAnswer(url: string, host: string, result: ImageBytesResult, answer: AnswerTracker, gate: ChallengeCooldown): void {
+  const { status, reason, signals } = result as Partial<ImageBytesFailure>;
+  if (reason === 'timeout') answer.failed(new Error('timeout'));
+  else if (status !== undefined) answer.answered(status);
+  decidePause(
+    { cooldown: gate, store: getCfCookieStore() },
+    { url, host, lane: 'image', status: status === 403 ? undefined : status, retryAfter: signals?.['retry-after'], mitigated: signals?.['cf-mitigated'] },
+  );
 }
 
 /**
@@ -132,7 +153,7 @@ export function paceImageBytesByHost(
   // well); the send is settled on the limiter and the clock; the transport is INVOKED; and the send is
   // recorded on the clock and the observer at the instant after that invocation (rev 7 SEND BLOCK).
   type Sent = { sent: Promise<ImageBytesResult> } | { refused: ImageBytesResult };
-  const clockTurn = (host: string, floor: number, url: string, options: ImageFetchOptions | undefined) => async (): Promise<Sent> => {
+  const clockTurn = (host: string, floor: number, url: string, options: ImageFetchOptions | undefined, onSent: (waited: boolean) => void) => async (): Promise<Sent> => {
     const start = now();
     let slot = hostClock.reserve(host, start + limiter.msUntilReady(host, start), floor);
     for (;;) {
@@ -154,6 +175,7 @@ export function paceImageBytesByHost(
         const sentAt = now();
         hostClock.markSent(host, sentAt);
         hostClock.recordSend(host, 'image', sentAt);
+        onSent(hostClock.lastSendWaited?.(host) === true);
         return { sent };
       }
       await sleep(wait);
@@ -171,16 +193,25 @@ export function paceImageBytesByHost(
       return { ok: false, reason: 'refused', detail: `${host} is cooling from a Cloudflare challenge for another ${Math.ceil(cooling / 1000)}s` };
     }
     const floor = hostClock.floorFor(host);
+    const answer = trackAnswer({ clock: { noteAnswer: (...noted) => hostClock.noteAnswer?.(...noted) }, url, caller: 'image', now });
+    const paused = hostPause().covers(host);
     let result: ImageBytesResult;
-    if (floor === undefined) {
-      await awaitTurn(host, limiterTurn(host));
-      hostClock.recordSend(host, 'image', now());
-      result = await fetcher(url, options);
-    } else {
-      const turn = await awaitTurn(host, clockTurn(host, floor, url, options));
-      if ('refused' in turn) return turn.refused;
-      result = await turn.sent;
+    try {
+      if (floor === undefined) {
+        await awaitTurn(host, limiterTurn(host));
+        hostClock.recordSend(host, 'image', now());
+        answer.sent(hostClock.lastSendWaited?.(host) === true);
+        result = await fetcher(url, options);
+      } else {
+        const turn = await awaitTurn(host, clockTurn(host, floor, url, options, answer.sent));
+        if ('refused' in turn) return turn.refused;
+        result = await turn.sent;
+      }
+    } catch (error) {
+      if (paused) answer.failed(error);
+      throw error;
     }
+    if (paused) settleImageAnswer(url, host, result, answer, deps.gate ?? getChallengeCooldown());
     // Cast rather than narrow on `ok`: this module is also compiled under the tests' non-strict
     // config, where a boolean discriminant does not narrow a union.
     const failure = result.ok ? undefined : (result as ImageBytesFailure);

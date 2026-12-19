@@ -15,6 +15,7 @@ import { assembleCatalog, type Catalog, type CatalogServices } from '../driver/a
 import { makeFetchSearch, type FetchSearchTransports } from './fetchSearch.js';
 import { impitFetchBody, impitFetchBodyDetailed } from './impitFetch.js';
 import { getCfCookieStore, type CfCookieSource } from './cookieJar.js';
+import { blockSignalsOf } from './blockSignals.js';
 import { createFailureReporterFromEnv } from './failureReporter.js';
 import type { FetchBodyDetail, FetchBodyOutcome, FetchRequest } from './engineServices/capturingFetch.js';
 import type { ExtractionRuleset, StoreCapabilities } from '@figurecollecting/scraper-plugin-contract';
@@ -97,6 +98,7 @@ export function createHttpFetchDetailed(options: { store?: CfCookieSource } = {}
       body,
       ...(typeof res.status === 'number' ? { status: res.status } : {}),
       ...(typeof res.url === 'string' && res.url !== '' ? { finalUrl: res.url } : {}),
+      ...blockSignalsOf(res.headers),
     };
   };
 }

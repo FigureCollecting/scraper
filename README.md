@@ -1541,6 +1541,13 @@ See `.env.example` for complete configuration template.
   - The run lives in memory only: after a restart a restored cooldown comes back with a run of 0, and a clean fetch that lands while a window is open ends the run (the window and the stale mark stay). Either way the next window costs up to the threshold in refused fetches, not one
   - Unset/invalid (not a whole number ≥ 1) → default
   - Default: `5`
+- `SCRAPE_HOST_PAUSE`: Hosts whose refusals are handled properly, as a comma list in `SCRAPE_HOST_CLOCK`'s grammar (e.g. `myfigurecollection.net`)
+  - A plain 429 pauses every request to that host for its `Retry-After` (seconds or an HTTP date, kept between 60 s and 30 min; unreadable or absent → 60 s). No other store is slowed
+  - A Cloudflare page, a `cf-mitigated: challenge` header or a plain 403 is a bot check: the item fails once, no follow-up is sent, and the cooldown above opens. A plain 403 on an image does not count
+  - During either, the host's queued items keep their place and their attempts; none is failed
+  - Open pauses survive a restart and show on `/health/detailed` as `hostPauses`, never as a cooldown. Each answer is logged as one `[ANSWER]` line
+  - `hostClock.hosts[].answers` on `/health/detailed` counts answers by status for every store, whatever this is set to; an image's answer is counted on a listed host only
+  - Unset or `off` (default) → no host, and nothing changes
 - `CF_COOKIE_FILE`: Path to the stored-cookie file (hand-minted Cloudflare clearance / session cookies, keyed by host) — see **Stored Cloudflare cookies** below
   - Unset/blank (default): the jar is disabled and every lane behaves exactly as before
   - Example: `/var/run/fc/cf-cookies/cf-cookies.json` (a Secret mounted as a directory, so a refresh changes the file's mtime)

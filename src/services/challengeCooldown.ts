@@ -93,6 +93,12 @@ function resolveGateThresholdFromEnv(): number {
   return validThreshold(Number(raw));
 }
 
+/** A pause's saved reason starts with this, which is how a restart tells its row from a stop's. */
+export const PAUSE_REASON_PREFIX = 'pause:';
+
+/** The longest pause a restart restores (the Retry-After cap): a saved row cannot hold a host for longer. */
+const MAX_RESTORED_PAUSE_MS = 30 * 60_000;
+
 /** Host key normalization — lowercase, trimmed, `www.` stripped (matches ProfileRegistry). */
 export function normalizeHost(host: string): string {
   return host.trim().toLowerCase().replace(/^www\./, '');
@@ -210,6 +216,11 @@ export class ChallengeCooldownError extends Error {
  */
 export class ChallengeCooldown {
   private readonly entries = new Map<string, CooldownEntry>();
+  /**
+   * Per-host PAUSES ({@link hold}), kept apart from `entries`: a pause closes the host to every caller
+   * like a stop, but it is no challenge, so it has no streak, no history and no place in `list()`.
+   */
+  private readonly holds = new Map<string, CooldownEntry>();
   private readonly now: () => number;
   private readonly windowMs: number;
   private readonly maxWindowMs: number;
@@ -269,6 +280,11 @@ export class ChallengeCooldown {
     for (const entry of entries) {
       if (entry.until <= now) continue;
       const key = normalizeHost(entry.host);
+      if (entry.reason.startsWith(PAUSE_REASON_PREFIX)) {
+        this.holds.set(key, { ...entry, host: key, until: Math.min(entry.until, now + MAX_RESTORED_PAUSE_MS) });
+        loaded++;
+        continue;
+      }
       this.entries.set(key, { ...entry, host: key });
       // No schema change: the streak is read back off the entry's own window (base × 2^(streak-1)).
       const doublings = Math.round(Math.log2(Math.max(1, (entry.until - entry.openedAt) / this.windowMs)));
@@ -336,6 +352,47 @@ export class ChallengeCooldown {
     return entry;
   }
 
+  /**
+   * PAUSE `host` for `ms` (SCRAPE_HOST_PAUSE: a plain 429). `isOpen` and `remaining` then stop every
+   * caller exactly as a stop does, but the streak and the history do not move. It never shortens a longer
+   * window, and it is saved so a restart keeps it; a live stop's own saved row is left alone.
+   * `reason` starts with {@link PAUSE_REASON_PREFIX}.
+   */
+  hold(host: string, ms: number, reason: string): void {
+    const key = normalizeHost(host);
+    if (this.remaining(key) >= ms) return;
+    const now = this.now();
+    const entry: CooldownEntry = { host: key, until: now + ms, reason, openedAt: now };
+    this.holds.set(key, entry);
+    if (!this.isStopped(key)) this.persist((p) => p.saveCooldown(entry));
+    // eslint-disable-next-line no-console
+    console.warn(`[COOLDOWN] paused ${key} for ${Math.round(ms / 1000)} s (${reason})`);
+  }
+
+  /** What is left of `key`'s pause. A clock set back restarts it, so it never outlives its own length. */
+  private holdRemaining(key: string): number {
+    const hold = this.holds.get(key);
+    if (hold === undefined) return 0;
+    const now = this.now();
+    if (now < hold.openedAt) {
+      hold.until = now + (hold.until - hold.openedAt);
+      hold.openedAt = now;
+    }
+    return Math.max(0, hold.until - now);
+  }
+
+  /** The open pauses (what /health/detailed lists as `hostPauses`). */
+  pauses(): CooldownView[] {
+    return [...this.holds.values()]
+      .map(({ host, reason }) => ({ host, remainingMs: this.holdRemaining(host), reason }))
+      .filter((pause) => pause.remainingMs > 0);
+  }
+
+  /** This register's time (the injected clock): what a Retry-After date is measured against. */
+  time(): number {
+    return this.now();
+  }
+
   /** base × 2^(streak-1), capped at the max. The exponent is bounded so a long streak cannot overflow. */
   private windowForStreak(streak: number): number {
     return Math.min(this.maxWindowMs, this.windowMs * 2 ** Math.min(streak - 1, 32));
@@ -346,17 +403,22 @@ export class ChallengeCooldown {
     return this.streaks.get(normalizeHost(host)) ?? 0;
   }
 
-  /** Whether `host` is currently cooling (an entry exists and has not yet reached `until`). */
+  /** Whether `host` is currently cooling: its stop or its pause has not yet reached `until`. */
   isOpen(host: string): boolean {
-    const entry = this.entries.get(normalizeHost(host));
+    return this.remaining(host) > 0;
+  }
+
+  /** Whether `key`'s challenge stop is live, whatever its pause says. */
+  private isStopped(key: string): boolean {
+    const entry = this.entries.get(key);
     return entry !== undefined && this.now() < entry.until;
   }
 
   /** Milliseconds left before `host` clears, or 0 if not open / already expired. */
   remaining(host: string): number {
-    const entry = this.entries.get(normalizeHost(host));
-    if (entry === undefined) return 0;
-    return Math.max(0, entry.until - this.now());
+    const key = normalizeHost(host);
+    const entry = this.entries.get(key);
+    return Math.max(0, entry === undefined ? 0 : entry.until - this.now(), this.holdRemaining(key));
   }
 
   /**
@@ -366,7 +428,11 @@ export class ChallengeCooldown {
   clear(host: string): boolean {
     const key = normalizeHost(host);
     this.streaks.delete(key);
-    if (!this.entries.delete(key)) return false;
+    const held = this.holds.delete(key);
+    if (!this.entries.delete(key)) {
+      if (held) this.persist((p) => p.removeCooldown(key));
+      return false;
+    }
     // Every entry has a history row (open and restore write both), so this read always finds one.
     this.hostHistory.get(key)!.clearedAt = this.now();
     this.persist((p) => p.removeCooldown(key));
@@ -388,7 +454,7 @@ export class ChallengeCooldown {
     const key = normalizeHost(host);
     const count = (this.gateFailures.get(key) ?? 0) + 1;
     this.gateFailures.set(key, count);
-    if (count < this.gateFailureThreshold || this.isOpen(key)) return { count };
+    if (count < this.gateFailureThreshold || this.isStopped(key)) return { count };
     return { count, opened: this.open(key, `${count} consecutive gate failures (${reason})`) };
   }
 

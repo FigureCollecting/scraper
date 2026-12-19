@@ -16,6 +16,8 @@
  *     `challengeHistory: [{host, open, lastOpenedAt, lastWindowMin, lastReason, streak, lastClearedAt,
  *     challenged60m, queueFastFails60m}]` (each host's LAST window, open or closed, so a window that
  *     closed before the check still shows, and real challenged responses counted apart from fast-fails),
+ *     `hostPauses: [{host, remainingMs, reason}]` (the open pauses of SCRAPE_HOST_PAUSE hosts after a
+ *     plain 429; never listed in the two above, which mean a bot check),
  *     `rawStore: {configured, stats?}` (the raw-capture sink's counters — page + asset lanes,
  *     plus its admission queue: `queued` (with its lane split `queuedPages` / `queuedAssets`, so
  *     images parked behind pages read differently from pages backed up), `inFlight`, `dropped`, `assetRefusedReserve` (images
@@ -59,7 +61,8 @@
  *     explains a queueStore `held`; why a plugin was refused stays in the pod log), and
  *     `hostClock: {mode, hosts: [{host, floorMs, clocked, sends60m: {<caller>: n}, minGapMs60m,
  *     underFloor60m, constrainedGaps60m, meanConstrainedGapMs60m, clockRefusals60m: {<caller>: n},
- *     listingFetchP99Ms60m, lookupP95Ms60m, lastSendAt}]}` (the shared host clock's send-time
+ *     listingFetchP99Ms60m, lookupP95Ms60m, lastSendAt, answers?: {since, figure: {<status>: n}, list,
+ *     other}}]}` (`answers` = totals since the process started; the rest is the shared host clock's send-time
  *     observer: per store host, the trailing hour of requests measured at the instant each was handed
  *     to its transport — with the clock off too, so it is the live negative control for
  *     SCRAPE_HOST_CLOCK; callers queue, image, catalogListing, catalogSeed, catalogRotating, resolve,
@@ -100,6 +103,8 @@ export interface HealthDeps {
   listChallengeCooldowns: () => CooldownView[];
   /** Each host's last window, open or closed (getChallengeCooldown().history()). */
   listChallengeHistory: () => CooldownHistoryView[];
+  /** The open SCRAPE_HOST_PAUSE pauses (getChallengeCooldown().pauses()): a 429, never a bot check. */
+  listHostPauses?: () => CooldownView[];
   /** The stored-cookie jar's per-host view (getCfCookieStore().view()) — names and flags, never values. */
   listCfCookies: () => CfCookieHostView[];
   /**
@@ -231,6 +236,7 @@ export function createHealthRoutes(deps: HealthDeps): Router {
         browserPool,
         challengeCooldowns: deps.listChallengeCooldowns(),
         challengeHistory: deps.listChallengeHistory(),
+        hostPauses: deps.listHostPauses?.() ?? [],
         cfCookies: deps.listCfCookies(),
         cookieSessionLost: sessionLostHosts(),
         residentialEgress: deps.getResidentialEgress(),
@@ -256,6 +262,7 @@ export function createHealthRoutes(deps: HealthDeps): Router {
         status: 'degraded',
         challengeCooldowns: deps.listChallengeCooldowns(),
         challengeHistory: deps.listChallengeHistory(),
+        hostPauses: deps.listHostPauses?.() ?? [],
         cfCookies: deps.listCfCookies(),
         cookieSessionLost: sessionLostHosts(),
         residentialEgress: deps.getResidentialEgress(),

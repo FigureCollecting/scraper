@@ -59,7 +59,9 @@
  *                   which hands a plugin a whole browser (no ruleset calls it).
  * GET /catalog?range= synthesises its window and fetches nothing.
  */
+import { getChallengeCooldown, type ChallengeCooldown } from './challengeCooldown.js';
 import { getHostClock, type HostClock, type HostClockCaller, type HostClockLatencyKind } from './hostClock.js';
+import { HostHeldError, hostPause } from './hostPause.js';
 
 /** One blocking caller's send. */
 export interface ClockedSendRequest {
@@ -78,7 +80,12 @@ export interface ClockedSendRequest {
   latency?: HostClockLatencyKind;
   /** Checked in the send block, after any wait: a reason not to send now (e.g. a cooldown opened). */
   veto?: () => string | undefined;
+  /** Called once, when the request has left: whether the clock had held it back (answerCount). */
+  onSent?: (waited: boolean) => void;
 }
+
+/** The reason a send to a SCRAPE_HOST_PAUSE host was kept back: its pause or its challenge stop is open. */
+export const HOST_HELD = 'paused';
 
 export type ClockedSendResult<T> =
   | { sent: true; value: T; waitedMs: number }
@@ -90,6 +97,8 @@ export interface ClockedSendDeps {
   clock?: HostClock;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** The register a pause host is checked against (default: the process register). */
+  cooldown?: Pick<ChallengeCooldown, 'isOpen'>;
 }
 
 const realSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -127,6 +136,10 @@ export async function sendOnHostClock<T>(
   const sleep = deps.sleep ?? realSleep;
   const { host, caller, budgetMs } = request;
   const start = now();
+  // SCRAPE_HOST_PAUSE: no blocking caller, whether or not it asks for a veto, sends to a held host. Asked
+  // before a slot is booked and again in the send block.
+  const held = (): boolean => hostPause().covers(host) && (deps.cooldown ?? getChallengeCooldown()).isOpen(host);
+  if (held()) return { sent: false, refused: false, reason: HOST_HELD };
   const awaitSent = async (sending: Promise<T>, waitedMs: number): Promise<ClockedSendResult<T>> => {
     try {
       return { sent: true, value: await sending, waitedMs };
@@ -141,6 +154,7 @@ export async function sendOnHostClock<T>(
     const sentAt = now();
     if (role === 'recorded') clock.record(host, sentAt, caller);
     else clock.recordSend(host, caller, sentAt);
+    request.onSent?.(clock.lastSendWaited(host));
     return awaitSent(sending, 0);
   }
 
@@ -168,18 +182,19 @@ export async function sendOnHostClock<T>(
     const waitedMs = at - start;
     // Never hand the transport a timeout of 0 or less: refused at the gate instead.
     if (budgetMs !== undefined && (waitedMs > cap || budgetMs - waitedMs <= 0)) return refuse(at, waitedMs);
-    const reason = request.veto?.();
+    const reason = request.veto?.() ?? (held() ? HOST_HELD : undefined);
     if (reason !== undefined) return { sent: false, refused: false, reason };
     clock.settle(host, at, floor);
     const sending = invoke(budgetMs === undefined ? undefined : budgetMs - waitedMs);
     const sentAt = now();
     clock.markSent(host, sentAt);
     clock.recordSend(host, caller, sentAt);
+    request.onSent?.(clock.lastSendWaited(host));
     return awaitSent(sending, waitedMs);
   }
 }
 
-/** {@link sendOnHostClock} for a caller whose failure path is an exception: a refusal throws HostClockRefusedError, a veto an Error. */
+/** {@link sendOnHostClock} for a caller whose failure path is an exception: a refusal throws HostClockRefusedError, a held host HostHeldError, a veto an Error. */
 export async function sendOnHostClockOrThrow<T>(
   request: ClockedSendRequest,
   invoke: (timeoutMs: number | undefined) => Promise<T>,
@@ -191,6 +206,7 @@ export async function sendOnHostClockOrThrow<T>(
     const clock = deps.clock ?? getHostClock();
     throw new HostClockRefusedError(request.host, request.caller, result.waitMs, clock.capMsFor(request.host) ?? 0);
   }
+  if (result.reason === HOST_HELD) throw new HostHeldError(request.host);
   throw new Error(result.reason);
 }
 

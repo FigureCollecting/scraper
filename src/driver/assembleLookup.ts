@@ -33,7 +33,8 @@ import type { FetchBodyOutcome } from '../services/engineServices/capturingFetch
 import { classifyFetchFailure } from '../services/failureClassifier.js';
 import type { FetchFailureReport, ReportFetchFailure } from '../services/failureReporter.js';
 import type { ProfileRegistry } from './profileRegistry.js';
-import type { HostClock } from '../services/hostClock.js';
+import { getHostClock, type HostClock } from '../services/hostClock.js';
+import { trackAnswer } from '../services/answerCount.js';
 import { sendOnHostClock } from '../services/hostClockSend.js';
 import type {
   ExtractionRuleset,
@@ -342,6 +343,7 @@ export function assembleLookup(services: LookupServices): Lookup {
         const retrieval = services.profiles.retrievalFor(p.host);
         const scope = retrieval?.bySearch?.scope ?? 'listed';
         if (mode === 'listed' && scope === 'orderable') orderableOnly.push(p.siteId);
+        const answer = trackAnswer({ clock: services.hostClock ?? getHostClock(), url: p.url, caller: 'lookup' });
         try {
           // BOUNDED per store: race the fetch against a timeout so one slow / hanging / CF-stalled
           // store can't keep the whole Promise.all pending. A timeout REJECTS → the catch below treats
@@ -362,9 +364,10 @@ export function assembleLookup(services: LookupServices): Lookup {
               minFetchMs: LOOKUP_MIN_FETCH_MS,
               latency: 'lookup',
               veto: () => (cd.isOpen(p.host) ? 'cooling' : undefined),
+              onSent: answer.sent,
             },
             ms => withTimeout(services.fetchSearchDetail ? services.fetchSearchDetail(p.url, transport) : services.fetchSearch(p.url, transport), ms ?? STORE_TIMEOUT_MS),
-            services.hostClock ? { clock: services.hostClock } : {},
+            { ...(services.hostClock ? { clock: services.hostClock } : {}), cooldown: cd },
           );
           if (!sent.sent) {
             // eslint-disable-next-line no-console
@@ -373,6 +376,7 @@ export function assembleLookup(services: LookupServices): Lookup {
             return null;
           }
           const outcome = gateOutcomeOf(sent.value);
+          answer.answered(outcome.status);
           const body = outcome.body;
           // HONEST SEARCH LANE: a CF challenge/block body is NOT parseable content — extractCandidates
           // would silently lift 0 candidates and pose the store as "carries nothing". Detect it BEFORE
@@ -409,6 +413,24 @@ export function assembleLookup(services: LookupServices): Lookup {
             { cooldown: cd, store: cfStore },
             { url: p.url, host: normalizeHost(p.host), lane: transport.transport ?? 'http', searchFetch: transport, ...outcome },
           );
+          // A pause host's bot check or 429 has closed the host: its body is no result page.
+          if (verdict === 'challenge' || verdict === 'held') {
+            const held = verdict === 'held';
+            // eslint-disable-next-line no-console
+            console.warn(`[lookup] ${sanitizeForLog(p.siteId)} search failed: ${held ? 'store answered 429' : 'challenge page'}`);
+            failed.push(p.siteId);
+            emitFailure({
+              site: p.siteId,
+              target: searchFailureTarget(p.siteId, query, mode),
+              kind: 'search',
+              origin: 'lookup',
+              reasonClass: held ? 'http_429' : 'challenge',
+              message: held ? 'search answered HTTP 429' : 'search was refused by a bot check',
+              transport: transport.transport ?? 'http',
+              ...(ruleset.version !== undefined ? { rulesetVersion: ruleset.version } : {}),
+            });
+            return null;
+          }
           if (verdict === 'clean' && !cd.isOpen(p.host)) markFreshIfStored(cfStore, p.url, normalizeHost(p.host));
           let candidates = await ruleset.extractCandidates(body, p.url);
           // Substring-store identity post-filter (record-mode): the store matched only the single
@@ -440,6 +462,7 @@ export function assembleLookup(services: LookupServices): Lookup {
             : candidates;
           return { siteId: p.siteId, host: p.host, url: p.url, storeQuery: p.query ?? '', candidates: decorated, ...(filtered !== undefined ? { filtered } : {}) };
         } catch (err) {
+          answer.failed(err);
           // Surface WHY a store dropped out (CF block / invalid impersonation profile / parse error).
           // eslint-disable-next-line no-console
           console.warn(`[lookup] ${sanitizeForLog(p.siteId)} search failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`);

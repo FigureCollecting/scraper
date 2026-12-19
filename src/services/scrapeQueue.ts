@@ -45,6 +45,8 @@ import { ResidentialEgressUnavailableError } from './residentialEgress.js';
 import { ChallengeLaneUnavailableError } from './browserChallenge.js';
 import { getCfCookieStore, markStaleIfStored, markFreshIfStored, type CfCookieStoreLike } from './cookieJar.js';
 import { observeGate } from './gateSignal.js';
+import { HostHeldError, hostPause } from './hostPause.js';
+import { trackAnswer } from './answerCount.js';
 import { getRawCaptureSink } from './s3ObjectStore.js';
 import { createIngestEmitterFromEnv } from './ingestEmitter.js';
 import { ROOT_CONTEXT, context } from '@opentelemetry/api';
@@ -536,6 +538,10 @@ function classifyError(error: Error | string): ErrorType {
   if (error instanceof ChallengeCooldownError) {
     return 'challenge_cooldown';
   }
+  // A follow-up its pause host's window kept back, after the figure's own page was read: a normal retry.
+  if (error instanceof HostHeldError) {
+    return 'rate_limited';
+  }
   if (error instanceof EmptyIngestRecordError) {
     return 'empty_record';
   }
@@ -660,6 +666,15 @@ function shouldRetry(error: Error | string, errorType: ErrorType, retryCount: nu
   // then lands FAILED — never an infinite loop.
   return ['timeout', 'rate_limited', 'network', 'empty_record', 'unknown'].includes(errorType);
 }
+
+/**
+ * A pause host's window opened between an item's dispatch and its send: nothing was sent, so the item goes
+ * back to its tier with its attempts untouched (dispatchNext). Internal to the queue, never a failure.
+ */
+class HeldBeforeSend extends Error {}
+
+/** The longest the scan sleeps while a held figure is in the mix: one pending timer delays every store. */
+const HELD_RECHECK_MS = 5000;
 
 /**
  * The id anti-sequence compares for a queued URL: its last path segment when that is all digits (an MFC
@@ -2130,6 +2145,12 @@ export class ScrapeQueue {
         }
 
       } catch (error: any) {
+        if (error instanceof HeldBeforeSend) {
+          fastFailedOnCooldown = true; // nothing was sent: no pacing slot used
+          this.addToQueue(item);
+          this.store.fail(item.id, item.retryCount, item.errorType);
+          return;
+        }
         // Handle failure
         fastFailedOnCooldown = error instanceof ChallengeCooldownError;
         this.handleFailure(item, error);
@@ -2231,9 +2252,11 @@ export class ScrapeQueue {
     // Fail the item immediately with a typed ChallengeCooldownError (→ challenge_cooldown: not
     // retried, never the cookie-session-pause path). Expiry: once `until` passes, isOpen is false and
     // the fetch below proceeds normally.
+    // A pause host's figure is not failed: it goes back to wait (HeldBeforeSend).
     const cooldown = this.getChallengeCooldownStore();
     for (;;) {
       if (host !== undefined && cooldown.isOpen(host)) {
+        if (hostPause().covers(host)) throw new HeldBeforeSend();
         const minsLeft = Math.max(1, Math.ceil(cooldown.remaining(host) / 60_000));
         console.warn(`[COOLDOWN] skipped ${sanitizeForLog(item.url)} (${host} cooling, ${minsLeft} min left)`);
         cooldown.recordSkip(host);
@@ -2251,9 +2274,14 @@ export class ScrapeQueue {
     // invocation (capturingFetch has no await before its transports.* call, so invoking it reaches
     // the transport synchronously), then await. Stamping before the call left the next request short
     // by whatever synchronous work ran between the stamp and the transport's entry.
+    const answer = trackAnswer({ clock: this.hostClock ?? getHostClock(), url: item.url, caller: 'queue' });
     const sending = this.getCapturingFetch()(item.url, searchFetch, { cookies: item.cookies });
-    this.recordRecordSend(host);
-    const page = await sending;
+    if (host !== undefined) answer.sent(this.recordRecordSend(host));
+    const page = await sending.catch((error: unknown) => {
+      answer.failed(error);
+      throw error;
+    });
+    answer.answered(page.status);
     // A clean (non-challenge) body proves this host serves real pages again — clear a lingering,
     // now-EXPIRED cooldown entry so /health/detailed stops listing it and the recovery is logged.
     // Guard on !isOpen: a still-LIVE window (one the search fan-out opened on this host WHILE this
@@ -2267,14 +2295,17 @@ export class ScrapeQueue {
     // body or a 5xx from a GATED host (stored cookies, a declared Cloudflare gate, or the residential
     // exit) is a refused gate, not a recovery — it marks the cookies stale and strikes toward the
     // host's cooldown (N in a row open it), and it never clears the cooldown or marks the host FRESH.
-    if (
-      host !== undefined &&
-      observeGate(
-        { cooldown, store: this.getCfCookieStoreRef() },
-        { url: item.url, host, lane: laneOf(searchFetch), searchFetch, status: page.status, body: page.html, challenge: page.challenge },
-      ) === 'clean' &&
-      !cooldown.isOpen(host)
-    ) {
+    const verdict =
+      host === undefined
+        ? undefined
+        : observeGate(
+            { cooldown, store: this.getCfCookieStoreRef() },
+            {
+              url: item.url, host, lane: laneOf(searchFetch), searchFetch, status: page.status, body: page.html,
+              challenge: page.challenge, retryAfter: page.retryAfter, mitigated: page.mitigated,
+            },
+          );
+    if (host !== undefined && verdict === 'clean' && !cooldown.isOpen(host)) {
       cooldown.clear(host);
       markFreshIfStored(this.getCfCookieStoreRef(), item.url, host);
     }
@@ -2284,6 +2315,11 @@ export class ScrapeQueue {
     // /health/detailed, and the cookie runbook). Costs one comparison on traffic that was happening
     // anyway, moves nothing unless that exact pair is seen, and never throws.
     observeMfcItemFetch(item.url, page.status, { body: page.html, challenge: page.challenge });
+    // A bot check on a pause host has already opened the stop (decidePause). The figure fails here, before
+    // its ruleset could send a follow-up to the host that just refused us.
+    if (verdict === 'challenge' && host !== undefined && hostPause().covers(host)) {
+      throw new ChallengePageError(item.url, laneOf(searchFetch), []);
+    }
     // STATUS GATE (R1) — what the STORE said, before the ruleset is asked to lift anything. Every
     // lane now surfaces {status, finalUrl}, so a 404/410 (the item is gone), a 403/429/5xx (the door
     // is closed or the host is unwell) and an item URL that bounced to the store's front page each
@@ -2529,6 +2565,7 @@ export class ScrapeQueue {
       baseDelayMs: caps?.rateLimit?.baseDelayMs,
       // fetchBody follow-ups book on the queue's clock (QB-U30b): an injected one, else the process clock.
       ...(this.hostClock ? { hostClock: this.hostClock } : {}),
+      gate: { cooldown: this.getChallengeCooldownStore(), store: this.getCfCookieStoreRef() },
     });
   }
 
@@ -2621,13 +2658,14 @@ export class ScrapeQueue {
    * The record's transport has just been invoked (rev 7, QB-U30b): move the host's last send on the
    * clock to this instant (a host in scope) and report it to the send-time observer (every store host,
    * whatever the scope says). The recorded instant is therefore at or after the transport's entry.
+   * Returns whether the clock had held the send back.
    */
-  private recordRecordSend(host: string | undefined): void {
-    if (host === undefined) return;
+  private recordRecordSend(host: string): boolean {
     const clock = this.hostClock ?? getHostClock();
     const sentAt = Date.now();
     clock.markSent(host, sentAt);
     clock.recordSend(host, 'queue', sentAt);
+    return clock.lastSendWaited(host);
   }
 
   private getNextProcessableItem(now: number): QueueItem | null {
@@ -2643,6 +2681,8 @@ export class ScrapeQueue {
     // Smallest remaining wait among host-paced items, so a purely-pacing block can re-check
     // precisely instead of falling back to the generic 5s cooldown poll below.
     let minHostWaitMs = Infinity;
+    const pause = hostPause();
+    const challengeCooldown = this.getChallengeCooldownStore();
 
     for (const queue of queues) {
       for (let i = 0; i < queue.length; i++) {
@@ -2671,6 +2711,13 @@ export class ScrapeQueue {
         // the queue.
         const host = this.hostOf(item.url);
         if (host !== undefined) {
+          // A pause host whose window is open: the figure keeps its place. Asked BEFORE acquireHostSlot,
+          // which would book a slot for a figure that is not going.
+          if (pause.covers(host) && challengeCooldown.isOpen(host)) {
+            hostPacedCount++;
+            minHostWaitMs = Math.min(minHostWaitMs, challengeCooldown.remaining(host), HELD_RECHECK_MS);
+            continue;
+          }
           const remaining = this.acquireHostSlot(host, now);
           if (remaining > 0) {
             hostPacedCount++;
@@ -2891,9 +2938,14 @@ export class ScrapeQueue {
       durationMs,
     });
 
+    // A pause host's 429 or bot check already closed that host (decidePause), so it moves nothing global:
+    // neither the delay every store shares nor the success streak that recovers it.
+    const host = this.hostOf(item.url);
+    const closedItsOwnHost = errorType === 'rate_limited' && host !== undefined && hostPause().covers(host);
+
     // Handle rate limiting specially
     if (errorType === 'rate_limited') {
-      this.handleRateLimit();
+      if (!closedItsOwnHost) this.handleRateLimit();
 
       // Log rate limit event for rate-limit analysis
       const isCloudflare = error.message.toLowerCase().includes('cloudflare');
@@ -2909,7 +2961,7 @@ export class ScrapeQueue {
     // network (the host was cooling, so nothing was fetched), so it is NEUTRAL to the adaptive lane:
     // resetting the streak on it would let a trickle of same-host cooling items block the recovery a
     // real challenge escalated, holding the ×1.4 backoff + rateLimited flag open for the whole window.
-    if (errorType !== 'challenge_cooldown') {
+    if (errorType !== 'challenge_cooldown' && !closedItsOwnHost) {
       this.consecutiveSuccesses = 0;
     }
 
