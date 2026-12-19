@@ -443,7 +443,7 @@ describe('U2-9: a bot check latches 7000 ms until re-armed', () => {
     stores.splice(stores.indexOf(live.store), 1);
 
     live = paceRig({ dir, raw: `${MFC}=4000:30000@1` }); // only the floor changed: still latched
-    expect(live.lines.join('\n')).toMatch(/latched at 7000 ms since .* \(arm 1\)/);
+    expect(live.warnings.join('\n')).toMatch(/latched at 7000 ms since .* \(arm 1\)/);
     for (let i = 1; i <= 200; i++) live.rig.enqueue(itemUrl(i));
     await advance(20 * MIN, 2000);
     const restarted = gapsOf(live.rig.sendsTo(MFC));

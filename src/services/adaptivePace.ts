@@ -388,9 +388,7 @@ export function startAdaptivePace(o: StartAdaptivePaceOptions): { pace: Adaptive
     if (!pace.restoreLatch(latch)) continue;
     const since = latch.at >= 0 ? new Date(latch.at).toISOString() : 'an unreadable time';
     const line = `[PACE] ${normalizeClockHost(latch.host)} latched at ${PACE.latchedGapMs} ms since ${since} (arm ${latch.arm >= 0 ? latch.arm : 'unreadable'}); re-arm by changing the arm number`;
-    lines.push(line);
-    // eslint-disable-next-line no-console
-    console.warn(line);
+    warnings.push(line);
   }
   o.clock.setPace(pace);
   o.cooldown.setWindowListener((host, kind) => pace.noteWindow(host, kind));

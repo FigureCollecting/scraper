@@ -67,7 +67,12 @@ export interface Sends {
   other: Sent[];
 }
 
-export async function run(kind: Kind, setup?: (rig: Rig) => void): Promise<Sends> {
+/**
+ * `deployed`: CATALOG_STORE_TIMEOUT_MS at its deployed 60 s for the run, so list pages wait for the clock
+ * (the pace switches on only then); unset, the default 30 s sends them at once and records them.
+ */
+export async function run(kind: Kind, setup?: (rig: Rig) => void, deployed = false): Promise<Sends> {
+  if (deployed) process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
   jest.useFakeTimers();
   jest.setSystemTime(T0);
   let k = 0;
@@ -122,5 +127,6 @@ export async function run(kind: Kind, setup?: (rig: Rig) => void): Promise<Sends
     rig.queue.stop();
     rig.queue.clear();
     jest.useRealTimers();
+    if (deployed) delete process.env.CATALOG_STORE_TIMEOUT_MS;
   }
 }
