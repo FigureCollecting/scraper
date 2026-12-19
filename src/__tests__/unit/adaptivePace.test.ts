@@ -104,7 +104,8 @@ function paceRig(o: PaceRigOptions = {}): PaceRig {
     hostClock: rig.clock,
   });
   const image = paceImageBytesByHost(async url => {
-    await rig.transport(url);
+    const got = await rig.transport(url);
+    if (got.status !== 200) return { ok: false, reason: 'http-status', status: got.status } as any;
     return { ok: true, bytes: Buffer.from('x'), contentType: 'image/png', status: 200, finalUrl: url, headers: {} } as any;
   }, new HostRateLimiter(() => undefined), { cooldown: rig.cooldown, hostClock: rig.clock, gate: rig.cooldown } as any);
   return { rig, pace, store, lines: started.lines, warnings: started.warnings, gapAtSend, catalog, image };
@@ -620,6 +621,35 @@ describe('U2-9: a bot check latches 7000 ms until re-armed', () => {
     live.rig.cooldown.open('other.test', 'challenge page', 'http');
     expect(live.rig.cooldown.isStopped(MFC)).toBe(true);
     expect(live.pace.view(MFC, Date.now(), 0)?.latched).toBe(false);
+  });
+});
+
+describe('F4 ruling: a 429 from any caller is a failure of the host', () => {
+  it('an image 429 on the main host raises the gap as one failure, then the pause raises it again', async () => {
+    live = paceRig({ raw: `${MFC}=10000:60000@1`, answer: url => (url.includes('?image=') ? { status: 429, body: 'slow' } : CLEAN) });
+    expect(live.pace.gapMs(MFC)).toBe(10000);
+    const done = live.image(`https://${MFC}/?image=1`).catch(() => undefined);
+    await advance(2000);
+    await done;
+    report('gap after an image 429 at 10000', live.pace.gapMs(MFC));
+    expect(live.pace.gapMs(MFC)).toBe(19044); // 10000 x1.38 (the failure) x1.38 (the pause)
+  });
+
+  it('a list page 429 counts the same way', async () => {
+    live = paceRig({ raw: `${MFC}=10000:60000@1`, answer: url => (url.includes('mode=browse') ? { status: 429, body: 'slow' } : CLEAN) });
+    const done = live.catalog.catalog('mfc', 1).catch(() => undefined);
+    await advance(30_000);
+    await done;
+    expect(live.pace.gapMs(MFC)).toBe(19044);
+  });
+
+  it('a figure 429 still counts once: its own first failure, then the pause (no second failure from the same answer)', async () => {
+    live = paceRig({ raw: `${MFC}=10000:60000@1`, answer: url => (url.endsWith('/item/1') ? { status: 429, body: 'slow' } : CLEAN) });
+    live.rig.enqueue(itemUrl(1));
+    await advance(5000);
+    expect(live.rig.sendsTo(MFC)).toHaveLength(1);
+    report('gap after a figure 429 at 10000', live.pace.gapMs(MFC));
+    expect(live.pace.gapMs(MFC)).toBe(19044);
   });
 });
 

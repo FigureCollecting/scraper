@@ -186,6 +186,8 @@ export interface AdaptivePaceDeps {
 
 export class AdaptivePace {
   private readonly hosts = new Map<string, HostState>();
+  /** Hosts whose queue figure 429 is being judged right now (queueRefusal). */
+  private readonly queueRefusals = new Set<string>();
   private readonly limiter: HostRateLimiter;
   private readonly now: () => number;
 
@@ -292,10 +294,26 @@ export class AdaptivePace {
     if (state === undefined) return;
     const key = state.setting.host;
     const now = this.now();
+    if (kind === 'refusal') {
+      // A 429 from any caller (an image, a list page, a lookup) is one failure of the host. The queue's own
+      // figure answer is counted by noteAnswer under the first-failure rule, so it is skipped here.
+      if (!this.queueRefusals.delete(key)) this.limiter.recordRateLimited(key, now);
+      return;
+    }
     state.windows = [...state.windows.filter(at => now - at < PACE.capWindowMs), now];
     this.limiter.recordRateLimited(key, now);
     this.limiter.holdAtLeast(key, PACE.afterPauseMs, now);
     if (kind === 'bot-check' && !state.latched) this.latch(state, now);
+  }
+
+  /**
+   * The queue is about to judge a figure answer that was a 429 (`expected` true), or is done judging it (false):
+   * the refusal that answer reports through the cooldown is the figure's, counted by noteAnswer, not again.
+   */
+  queueRefusal(host: string, expected: boolean): void {
+    const key = normalizeClockHost(host);
+    if (expected) this.queueRefusals.add(key);
+    else this.queueRefusals.delete(key);
   }
 
   private latch(state: HostState, now: number): void {

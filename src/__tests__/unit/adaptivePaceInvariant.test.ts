@@ -30,13 +30,13 @@ const DURABLE: PaceLatchStore = { durable: true, saveLatch: () => undefined, lat
 const ON = `${MFC}=3000:30000@1`;
 
 /** Run a kind with the pace started from `raw` on `store` (the queue's own store stays as on develop). */
-async function withPace(kind: Kind, raw: string | undefined, store: PaceLatchStore, deployed = false): Promise<{ sends: Sends; on: boolean }> {
+async function withPace(kind: Kind, raw: string | undefined, store: PaceLatchStore, deployed = false, honest = false): Promise<{ sends: Sends; on: boolean }> {
   let on = false;
   const sends = await run(kind, rig => {
     const started = startAdaptivePace({ raw, clock: rig.clock, cooldown: rig.cooldown, store, pauseCovers: host => hostPause().covers(host) });
     on = started.pace.covers(MFC);
     rig.queue.setAdaptivePace(started.pace);
-  }, deployed);
+  }, deployed, honest);
   return { sends, on };
 }
 
@@ -76,6 +76,32 @@ describe.each(Object.entries(KINDS))('%s, the pace on', (name, kind) => {
     expect(sends.other.map(([, what]) => what).sort()).toEqual(was.map(([, what]) => what).sort());
     sends.other.forEach(([at], n) => expect(at).toBeGreaterThanOrEqual(was[n][0]));
     process.stdout.write(`[U2-13] ${name}: other store byte-identical ${JSON.stringify(sends.other) === JSON.stringify(was)}\n`);
+  });
+});
+
+/**
+ * F4 ruling: under every refusal pattern the pace never sends MFC more in any hour than develop. Here an image
+ * that takes a refused slot gets that refusal (`honest`); in U1's runs it answers 200, so a pattern's refusals
+ * can reach nobody and MFC's pages then see long clean runs that develop's timing never met. Develop's honest
+ * runs: fixtures/hostClock/paceInvariantHonestBase.json, recorded by this module on 65ae2227 (deployed budget).
+ */
+const honestBase: Record<string, Sends> = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'hostClock', 'paceInvariantHonestBase.json'), 'utf8'));
+const HOUR = 60 * 60_000;
+const perHour = (sends: Sends['mfc'], hours: number) => Array.from({ length: hours }, (_, h) => sends.filter(([at]) => Math.floor(at / HOUR) === h).length);
+
+describe.each(Object.entries(KINDS))('%s, refusals delivered to whoever takes them', (name, kind) => {
+  it('pace unset: every send exactly as on develop', async () => {
+    const sends = await run(kind, undefined, true, true);
+    expect(sends).toEqual(honestBase[`honest: ${name}`]);
+  });
+
+  it('pace on: no hour with more MFC sends than develop', async () => {
+    const { sends, on } = await withPace(kind, ON, DURABLE, true, true);
+    const dev = perHour(honestBase[`honest: ${name}`].mfc, kind.hours);
+    const paced = perHour(sends.mfc, kind.hours);
+    process.stdout.write(`[F4] ${name}: develop ${dev.join(',')} | pace ${paced.join(',')}\n`);
+    expect(on).toBe(true);
+    paced.forEach((n, h) => expect(n).toBeLessThanOrEqual(dev[h]));
   });
 });
 

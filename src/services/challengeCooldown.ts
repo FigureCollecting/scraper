@@ -187,7 +187,7 @@ function withinHour(times: readonly number[], now: number): number[] {
  * re-open a cooling host to traffic.
  */
 /** What began on a host: a bot check (any {@link ChallengeCooldown.open}), a stop from gate failures, or a pause. */
-export type WindowKind = 'bot-check' | 'stop' | 'pause';
+export type WindowKind = 'bot-check' | 'stop' | 'pause' | 'refusal';
 export type WindowListener = (host: string, kind: WindowKind) => void;
 
 export interface CooldownPersistence {
@@ -347,7 +347,8 @@ export class ChallengeCooldown {
   /**
    * Tell `listener` (with `null`, nobody) each time a window of a host begins: a bot check (every {@link open},
    * whoever called it, also one that keeps a longer live window), a stop from a run of gate failures
-   * ({@link recordGateFailure}), or a pause ({@link hold}). A listener that throws is ignored.
+   * ({@link recordGateFailure}), or a pause ({@link hold}); and each plain 429 ({@link pauseFor429}), as `refusal`,
+   * before its pause. A listener that throws is ignored.
    */
   setWindowListener(listener: WindowListener | null): void {
     this.windowListener = listener;
@@ -361,7 +362,7 @@ export class ChallengeCooldown {
     }
   }
 
-  private openWindow(host: string, reason: string, lane: string | undefined, kind: Exclude<WindowKind, 'pause'>): CooldownEntry {
+  private openWindow(host: string, reason: string, lane: string | undefined, kind: 'bot-check' | 'stop'): CooldownEntry {
     const key = normalizeHost(host);
     const now = this.now();
     const prior = this.entries.get(key);
@@ -420,6 +421,7 @@ export class ChallengeCooldown {
     this.refusals.set(key, count);
     this.cleanRuns.delete(key);
     this.persist((p) => p.saveRefusals?.(key, count));
+    this.tell(key, 'refusal'); // a 429 from any caller, told before the pause it opens
     const step = Math.min(MAX_PAUSE_MS, FIRST_PAUSE_MS * 2 ** Math.min(count - 1, 10));
     this.hold(key, Math.max(askedMs, step), reason);
   }

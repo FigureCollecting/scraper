@@ -2346,6 +2346,10 @@ export class ScrapeQueue {
     // body or a 5xx from a GATED host (stored cookies, a declared Cloudflare gate, or the residential
     // exit) is a refused gate, not a recovery — it marks the cookies stale and strikes toward the
     // host's cooldown (N in a row open it), and it never clears the cooldown or marks the host FRESH.
+    // U2 (F4): a paced figure's own 429 is counted by notePace below, under the first-failure rule, not again
+    // as a refusal of the host while observeGate pauses it.
+    const ownRefusal = paced !== undefined && page.status === 429;
+    if (ownRefusal) this.pace().queueRefusal(paced.host, true);
     const verdict =
       host === undefined
         ? undefined
@@ -2356,6 +2360,7 @@ export class ScrapeQueue {
               challenge: page.challenge, retryAfter: page.retryAfter, mitigated: page.mitigated,
             },
           );
+    if (ownRefusal) this.pace().queueRefusal(paced.host, false);
     if (host !== undefined && verdict === 'clean' && !cooldown.isOpen(host)) {
       cooldown.clear(host);
       markFreshIfStored(this.getCfCookieStoreRef(), item.url, host);

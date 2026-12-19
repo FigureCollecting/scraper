@@ -71,7 +71,12 @@ export interface Sends {
  * `deployed`: CATALOG_STORE_TIMEOUT_MS at its deployed 60 s for the run, so list pages wait for the clock
  * (the pace switches on only then); unset, the default 30 s sends them at once and records them.
  */
-export async function run(kind: Kind, setup?: (rig: Rig) => void, deployed = false): Promise<Sends> {
+/**
+ * `honest`: an image that takes the k-th slot gets that slot's answer (a 429 or a 403 from the pattern) unless
+ * the kind scripts its own image status. U1's runs leave it false: there the image draws a slot and answers 200,
+ * so the refusals a pattern assigns to images reach nobody, and MFC's pages see a pattern that depends on timing.
+ */
+export async function run(kind: Kind, setup?: (rig: Rig) => void, deployed = false, honest = false): Promise<Sends> {
   if (deployed) process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
   jest.useFakeTimers();
   jest.setSystemTime(T0);
@@ -106,8 +111,9 @@ export async function run(kind: Kind, setup?: (rig: Rig) => void, deployed = fal
   }
   let images = 0;
   const image = paceImageBytesByHost(async url => {
-    await rig.transport(url);
-    const status = kind.image?.(images++) ?? 200;
+    const got = await rig.transport(url); // an error rejects the image call, as in U1's runs
+    const slot = honest && typeof got.status === 'number' && got.status >= 400 ? got.status : 200;
+    const status = kind.image?.(images++) ?? slot;
     return (status === 200
       ? { ok: true, bytes: Buffer.from('x'), contentType: 'image/png', status, finalUrl: url, headers: {} }
       : { ok: false, reason: 'http-status', status }) as any;
