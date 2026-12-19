@@ -68,6 +68,7 @@ import { resolveCatalogStoreTimeoutMs } from '../driver/catalogStoreTimeout.js';
 import { deriveStream, type Rng } from './poolSelect.js';
 import { getProcessSeed } from './processSeed.js';
 import { hostPause } from './hostPause.js';
+import type { PaceView } from './adaptivePace.js';
 import { isBareHostname, normalizeSelectHost, parseHostSelect, type HostSelect, type HostSelectMode } from './hostSelect.js';
 
 /** Env var naming the hosts on the shared clock: `off` (default) | `all` | `all,-host,...` | `host,host,...`. */
@@ -274,6 +275,8 @@ export interface HostClockHostView {
   lastSendAt: string | null;
   /** Its answers by page kind and status since the process started; absent until the first one. */
   answers?: AnswerTotals;
+  /** SCRAPE_ADAPTIVE_PACE's state for a host it covers (U2); absent for every other host. */
+  pace?: PaceView;
 }
 
 /** /health/detailed's hostClock block. */
@@ -288,6 +291,18 @@ interface ObservedSend {
   caller: HostClockCaller;
   gapMs: number | undefined;
   constrained: boolean;
+  /** U2, a paced host only: the floor that applied to this send, and the gap it needed from the previous one. */
+  floorMs?: number;
+  neededMs?: number;
+}
+
+/** What the clock asks of SCRAPE_ADAPTIVE_PACE (adaptivePace.ts) about a host. */
+export interface ClockPace {
+  covers(host: string): boolean;
+  /** At most this many sends in any trailing 60 minutes; undefined = no cap. */
+  sendCap(host: string): number | undefined;
+  /** The host's `pace` block, given the sends of the trailing hour. */
+  view(host: string, now: number, capUsed: number): PaceView | undefined;
 }
 
 /** One refused reservation, or one latency sample. */
@@ -327,6 +342,9 @@ export class HostClock {
   private readonly startedAt = new Date().toISOString();
   private readonly scope: HostSelect;
   private floorSource: HostFloorSource | null = null;
+  private pace: ClockPace | null = null;
+  /** A paced host's floor at its latest settle, until the observer reads it for that send. */
+  private readonly settledFloors = new Map<string, number>();
 
   /**
    * @param inScope  which hosts this clock covers (see {@link parseHostClockScope}).
@@ -351,6 +369,29 @@ export class HostClock {
     return this.inScopeFn(normalizeClockHost(host));
   }
 
+  /**
+   * Bind (or with `null`, unbind) SCRAPE_ADAPTIVE_PACE (U2). For a host it covers: no booking or send while
+   * {@link ClockPace.sendCap} sends left in the trailing 60 minutes (every caller the observer saw); each
+   * observed send keeps the floor that applied to it, and underFloor60m compares with that; the view shows
+   * its `pace` block. Every other host: as before.
+   */
+  setPace(pace: ClockPace | null): void {
+    this.pace = pace;
+  }
+
+  /** The host's last observed send (any caller), or undefined if it never sent. */
+  lastSendAt(host: string): number | undefined {
+    return this.lastObserved.get(normalizeClockHost(host));
+  }
+
+  /** When the cap lets the host send again: 60 minutes after its cap-th last send; -Infinity with no cap or room left. */
+  private capOpensAt(key: string): number {
+    const cap = this.pace?.sendCap(key);
+    const log = this.observed.get(key);
+    if (cap === undefined || log === undefined || log.length < cap) return -Infinity;
+    return log[log.length - cap].at + HOST_CLOCK_WINDOW_MS;
+  }
+
   /** Bind (or with `null`, unbind) the floor source waiting callers are paced by. */
   setFloorSource(source: HostFloorSource | null): void {
     this.floorSource = source;
@@ -372,7 +413,7 @@ export class HostClock {
 
   /** The earliest time a booking with this floor may take: after the latest booking AND the last send. */
   private earliest(key: string, floorMs: number): number {
-    return Math.max(HostClock.after(this.bookings.get(key), floorMs), HostClock.after(this.sends.get(key), floorMs));
+    return Math.max(HostClock.after(this.bookings.get(key), floorMs), HostClock.after(this.sends.get(key), floorMs), this.capOpensAt(key));
   }
 
   /**
@@ -420,7 +461,7 @@ export class HostClock {
    */
   msUntilSendable(host: string, slot: number, now: number, floorMs: number): number {
     const key = normalizeClockHost(host);
-    const openAt = Math.max(slot, HostClock.after(this.sends.get(key), floorMs));
+    const openAt = Math.max(slot, HostClock.after(this.sends.get(key), floorMs), this.capOpensAt(key));
     if (now < openAt) {
       this.waited.add(key);
       return openAt - now;
@@ -451,6 +492,7 @@ export class HostClock {
     const key = normalizeClockHost(host);
     const floor = floorMs ?? this.bookings.get(key)?.floorMs ?? 0;
     const last = this.sends.get(key);
+    if (this.pace?.covers(key)) this.settledFloors.set(key, floor);
     if (last !== undefined && (last.at > sentAt || (last.at === sentAt && last.floorMs >= floor))) return;
     // QB-U30b: a new send draws its jitter, which spaces the next request with the floor. A send that
     // did not pass the gate (record) can land within the last send's jitter: the next allowed time
@@ -564,7 +606,16 @@ export class HostClock {
     if (!this.isStoreHost(key)) return;
     const previous = this.lastObserved.get(key);
     const log = this.observed.get(key) ?? [];
-    log.push({ at: sentAt, caller, gapMs: previous === undefined ? undefined : sentAt - previous, constrained });
+    const send: ObservedSend = { at: sentAt, caller, gapMs: previous === undefined ? undefined : sentAt - previous, constrained };
+    if (this.pace?.covers(key)) {
+      // U2: the floor this send was settled with (a send no clock held: the store's floor), and the gap it
+      // needed from the previous one, the larger of the two floors (HostClock.after).
+      const applied = this.settledFloors.get(key) ?? this.floorSource?.(key) ?? 0;
+      this.settledFloors.delete(key);
+      send.neededMs = Math.max(applied, log.at(-1)?.floorMs ?? 0);
+      send.floorMs = applied;
+    }
+    log.push(send);
     trim(log, sentAt);
     this.observed.set(key, log);
     this.lastObserved.set(key, sentAt);
@@ -605,7 +656,7 @@ export class HostClock {
       sends60m[send.caller] += 1;
       if (send.gapMs === undefined) continue;
       if (minGapMs60m === undefined || send.gapMs < minGapMs60m) minGapMs60m = send.gapMs;
-      if (send.gapMs < floorMs) underFloor60m += 1;
+      if (send.gapMs < (send.neededMs ?? floorMs)) underFloor60m += 1;
       if (send.constrained) {
         constrainedGaps60m += 1;
         constrainedSum += send.gapMs;
@@ -616,6 +667,7 @@ export class HostClock {
     const samples = (kind: HostClockLatencyKind) => (this.latencies.get(key)?.[kind] ?? []).filter(s => inWindow(s.at)).map(s => s.value);
     const last = this.lastObserved.get(key);
     const answers = this.answers.get(key);
+    const pace = this.pace?.view(key, now, HOST_CLOCK_CALLERS.reduce((sum, caller) => sum + sends60m[caller], 0));
     return {
       host: key,
       floorMs,
@@ -630,6 +682,7 @@ export class HostClock {
       lookupP95Ms60m: percentile(samples('lookup'), 0.95),
       lastSendAt: last === undefined ? null : new Date(last).toISOString(),
       ...(answers !== undefined ? { answers } : {}),
+      ...(pace !== undefined ? { pace } : {}),
     };
   }
 

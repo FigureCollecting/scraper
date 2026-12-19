@@ -20,6 +20,12 @@ export interface HostRateConfig {
   backoffMultiplier: number;
   recoveryDivisor: number;
   successThreshold: number;
+  /**
+   * The least time (ms) between two changes of the delay. While it has not passed since the last change,
+   * a full success run waits (it is kept, not lost); a failure is a change, so it restarts the time. Honoured
+   * only when the caller passes `now`. Absent: as before.
+   */
+  minStepMs?: number;
 }
 
 interface HostState {
@@ -27,6 +33,8 @@ interface HostState {
   currentDelay: number;
   lastRequestTime: number; // -1 = never dispatched
   consecutiveSuccesses: number;
+  /** When the delay last changed (minStepMs); -Infinity before the first change. */
+  lastChangeAt: number;
 }
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
@@ -69,7 +77,7 @@ export class HostRateLimiter {
     let s = this.hosts.get(host);
     if (!s) {
       const config = this.configFor(host) ?? this.defaultConfig;
-      s = { config, currentDelay: config.baseDelayMs, lastRequestTime: -1, consecutiveSuccesses: 0 };
+      s = { config, currentDelay: config.baseDelayMs, lastRequestTime: -1, consecutiveSuccesses: 0, lastChangeAt: -Infinity };
       this.hosts.set(host, s);
     }
     return s;
@@ -92,22 +100,28 @@ export class HostRateLimiter {
     this.stateFor(host).lastRequestTime = now;
   }
 
-  /** A success: recover the delay one step after `successThreshold` in a row. */
-  recordSuccess(host: string): void {
+  /** Whether `minStepMs` still holds the delay at `now` (only with both set). */
+  private tooSoon(s: HostState, now: number | undefined): boolean {
+    return s.config.minStepMs !== undefined && now !== undefined && now - s.lastChangeAt < s.config.minStepMs;
+  }
+
+  /** A success: recover the delay one step after `successThreshold` in a row (and `minStepMs`, with `now`). */
+  recordSuccess(host: string, now?: number): void {
     const s = this.stateFor(host);
     s.consecutiveSuccesses += 1;
-    if (s.consecutiveSuccesses >= s.config.successThreshold) {
+    if (s.consecutiveSuccesses >= s.config.successThreshold && !this.tooSoon(s, now)) {
       s.currentDelay = clamp(
         s.currentDelay / s.config.recoveryDivisor,
         s.config.minDelayMs,
         s.config.maxDelayMs,
       );
       s.consecutiveSuccesses = 0;
+      if (now !== undefined) s.lastChangeAt = now;
     }
   }
 
-  /** A rate-limit / block: back the delay off and reset the success streak. */
-  recordRateLimited(host: string): void {
+  /** A rate-limit / block: back the delay off and reset the success streak (with `now`, a change: minStepMs restarts). */
+  recordRateLimited(host: string, now?: number): void {
     const s = this.stateFor(host);
     s.currentDelay = clamp(
       s.currentDelay * s.config.backoffMultiplier,
@@ -115,6 +129,15 @@ export class HostRateLimiter {
       s.config.maxDelayMs,
     );
     s.consecutiveSuccesses = 0;
+    if (now !== undefined) s.lastChangeAt = now;
+  }
+
+  /** Raise the delay to at least `minMs` (within the clamp), reset the success streak, and restart minStepMs at `now`. */
+  holdAtLeast(host: string, minMs: number, now: number): void {
+    const s = this.stateFor(host);
+    s.currentDelay = clamp(Math.max(s.currentDelay, minMs), s.config.minDelayMs, s.config.maxDelayMs);
+    s.consecutiveSuccesses = 0;
+    s.lastChangeAt = now;
   }
 }
 

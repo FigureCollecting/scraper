@@ -47,6 +47,7 @@ import { MAX_PAUSE_MS, MAX_SAVED_REFUSALS, normalizeHost } from './challengeCool
 import { sanitizeForLog } from '../utils/security.js';
 import type { QueuePriority, ItemStatus } from './scrapeQueue.js';
 import { isQueueLane, type HostLaneRow, type QueueLane } from './queueLane.js';
+import type { SavedLatch } from './adaptivePace.js';
 
 /** The default directory — the mount point the fc-infra `scraper-queue` PVC provides. */
 export const DEFAULT_QUEUE_DIR = '/var/lib/scraper';
@@ -296,6 +297,10 @@ export interface ScrapeQueueStore {
   saveTrial(host: string, owed: boolean): void;
   /** Keep a host's run of plain 429s; 0 drops it. */
   saveRefusals(host: string, count: number): void;
+  /** SCRAPE_ADAPTIVE_PACE's latch (`host_pace_latch`): set for `host` under `arm` at `at`. Optional: a store without it keeps none. */
+  saveLatch?(host: string, arm: number, at: number): void;
+  /** The saved latches (an unreadable arm or time reads -1). */
+  latches?(): SavedLatch[];
   /** Startup reconciliation. Also flips expired leases to pending and drops expired cooldowns. */
   restore(now: number): RestoredQueue;
   counts(): QueueCounts;
@@ -361,7 +366,22 @@ CREATE TABLE IF NOT EXISTS host_refusals (
   host  TEXT PRIMARY KEY,
   count INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS host_pace_latch (
+  -- SCRAPE_ADAPTIVE_PACE (U2): a bot check set the host to 7000 ms under this arm number.
+  host       TEXT PRIMARY KEY,
+  arm        INTEGER NOT NULL,
+  latched_at INTEGER NOT NULL
+);
 `;
+
+/**
+ * Saved latches, read so that a corrupt row still latches: an arm or a time that is not a whole number in
+ * range reads as -1 (an unreadable arm holds whatever the variable says; it never throws, see VALID_PAUSE).
+ */
+const SELECT_LATCHES = `SELECT host,
+  CASE WHEN typeof(arm) = 'integer' AND arm BETWEEN 0 AND 9007199254740991 THEN arm ELSE -1 END AS arm,
+  CASE WHEN typeof(latched_at) = 'integer' AND latched_at BETWEEN 0 AND 9007199254740991 THEN latched_at ELSE -1 END AS at
+  FROM host_pace_latch WHERE typeof(host) = 'text' AND host <> ''`;
 
 /**
  * SCHEMA STEPS — every change to a table that already exists on someone's disk.
@@ -690,6 +710,11 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
     ),
     removeRefusals: db.prepare('DELETE FROM host_refusals WHERE host = ?'),
     selRefusals: db.prepare(`SELECT host, count FROM host_refusals WHERE ${VALID_REFUSAL}`),
+    saveLatch: db.prepare(
+      `INSERT INTO host_pace_latch (host, arm, latched_at) VALUES (?,?,?)
+       ON CONFLICT(host) DO UPDATE SET arm = excluded.arm, latched_at = excluded.latched_at`
+    ),
+    selLatches: db.prepare(SELECT_LATCHES),
     hasKey: db.prepare('SELECT 1 AS hit FROM queue_items WHERE mfc_id = ? LIMIT 1'),
     selKey: db.prepare('SELECT * FROM queue_items WHERE mfc_id = ? ORDER BY enqueued_at ASC LIMIT 1'),
     setPriority: db.prepare('UPDATE queue_items SET priority = ?, class_entered_at = COALESCE(?, class_entered_at) WHERE id = ?'),
@@ -1053,6 +1078,14 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
         const of = (st: string): number => Number(rows.find((r) => r.state === st)?.n ?? 0);
         return { pending: of('pending'), leased: of('leased'), parked: of('parked') };
       }, { ...NO_COUNTS });
+    },
+
+    saveLatch(host: string, arm: number, at: number): void {
+      write(() => stmt.saveLatch.run(normalizeHost(host), arm, at));
+    },
+
+    latches(): SavedLatch[] {
+      return read(() => (stmt.selLatches.all() as unknown as SavedLatch[]).map((r) => ({ host: r.host, arm: Number(r.arm), at: Number(r.at) })), []);
     },
 
     clearAll(): void {
