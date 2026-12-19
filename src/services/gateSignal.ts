@@ -111,7 +111,7 @@ export function gateFailureReason(o: GateOutcome, lane: string): string {
  * host, and any other answer, is `undefined` and nothing moves.
  *   - A bot check (a flagged Cloudflare page, `cf-mitigated: challenge` whatever the body, a plain 403)
  *     opens the host's challenge stop at once: `challenge`. Checked first, so a Cloudflare 429 is never a pause.
- *   - A plain 429 pauses the host for its Retry-After: `held`.
+ *   - A plain 429 pauses the host, longer for each one since its last clean page (pauseFor429): `held`.
  * A plain 403 says nothing about the lane's browser, so it does not take the browser lane's 3 h minimum.
  */
 export function decidePause(
@@ -128,7 +128,7 @@ export function decidePause(
     return 'challenge';
   }
   if (status !== 429) return undefined;
-  deps.cooldown.hold(host, parseRetryAfterMs(fetch.retryAfter, deps.cooldown.time()), `pause: HTTP 429 via ${lane} transport`);
+  deps.cooldown.pauseFor429(host, parseRetryAfterMs(fetch.retryAfter, deps.cooldown.time()), `pause: HTTP 429 via ${lane} transport`);
   return 'held';
 }
 
@@ -149,6 +149,7 @@ export function observeGate(
   if (fetch.challenge === true) return 'challenge';
   if (isCleanFetch(fetch)) {
     deps.cooldown.resetGateFailures(fetch.host);
+    if (fetch.status === 200) deps.cooldown.endRefusals(fetch.host);
     return 'clean';
   }
   if (!isGateFailure(fetch) || !isGatedHost(deps.store, fetch.url, fetch.searchFetch)) return 'other';

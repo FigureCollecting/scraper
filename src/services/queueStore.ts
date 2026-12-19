@@ -173,6 +173,10 @@ export interface RestoredQueue {
   parked: number;
   /** Cooldowns still open, so a restart does not immediately hammer a cooling host. */
   cooldowns: PersistedCooldown[];
+  /** SCRAPE_HOST_PAUSE pauses still open, from their own table. Absent when none. */
+  pauses?: PersistedCooldown[];
+  /** Each host's run of plain 429s (ChallengeCooldown.pauseFor429), open pause or not. Absent when none. */
+  refusals?: { host: string; count: number }[];
 }
 
 export interface QueueCounts {
@@ -283,6 +287,11 @@ export interface ScrapeQueueStore {
   reapExpiredLeases(now: number): PersistedQueueItem[];
   saveCooldown(entry: PersistedCooldown): void;
   removeCooldown(host: string): void;
+  /** A pause, in `host_pauses`: a table an older build never reads, so to it a pause is no stop. */
+  savePause(entry: PersistedCooldown): void;
+  removePause(host: string): void;
+  /** Keep a host's run of plain 429s; 0 drops it. */
+  saveRefusals(host: string, count: number): void;
   /** Startup reconciliation. Also flips expired leases to pending and drops expired cooldowns. */
   restore(now: number): RestoredQueue;
   counts(): QueueCounts;
@@ -317,6 +326,16 @@ CREATE TABLE IF NOT EXISTS host_cooldowns (
   until     INTEGER NOT NULL,
   reason    TEXT NOT NULL,
   opened_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS host_pauses (
+  host      TEXT PRIMARY KEY,
+  until     INTEGER NOT NULL,
+  reason    TEXT NOT NULL,
+  opened_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS host_refusals (
+  host  TEXT PRIMARY KEY,
+  count INTEGER NOT NULL
 );
 `;
 
@@ -631,6 +650,18 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
     removeCooldown: db.prepare('DELETE FROM host_cooldowns WHERE host = ?'),
     selCooldowns: db.prepare('SELECT * FROM host_cooldowns WHERE until > ? ORDER BY until ASC'),
     dropExpiredCooldowns: db.prepare('DELETE FROM host_cooldowns WHERE until <= ?'),
+    savePause: db.prepare(
+      `INSERT INTO host_pauses (host, until, reason, opened_at) VALUES (?,?,?,?)
+       ON CONFLICT(host) DO UPDATE SET until = excluded.until, reason = excluded.reason, opened_at = excluded.opened_at`
+    ),
+    removePause: db.prepare('DELETE FROM host_pauses WHERE host = ?'),
+    selPauses: db.prepare('SELECT * FROM host_pauses WHERE until > ?'),
+    dropExpiredPauses: db.prepare('DELETE FROM host_pauses WHERE until <= ?'),
+    saveRefusals: db.prepare(
+      `INSERT INTO host_refusals (host, count) VALUES (?,?) ON CONFLICT(host) DO UPDATE SET count = excluded.count`
+    ),
+    removeRefusals: db.prepare('DELETE FROM host_refusals WHERE host = ?'),
+    selRefusals: db.prepare('SELECT host, count FROM host_refusals'),
     hasKey: db.prepare('SELECT 1 AS hit FROM queue_items WHERE mfc_id = ? LIMIT 1'),
     selKey: db.prepare('SELECT * FROM queue_items WHERE mfc_id = ? ORDER BY enqueued_at ASC LIMIT 1'),
     setPriority: db.prepare('UPDATE queue_items SET priority = ?, class_entered_at = COALESCE(?, class_entered_at) WHERE id = ?'),
@@ -906,6 +937,19 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
       write(() => stmt.removeCooldown.run(normalizeHost(host)));
     },
 
+    savePause(entry: PersistedCooldown): void {
+      write(() => stmt.savePause.run(normalizeHost(entry.host), entry.until, entry.reason, entry.openedAt));
+    },
+
+    removePause(host: string): void {
+      write(() => stmt.removePause.run(normalizeHost(host)));
+    },
+
+    saveRefusals(host: string, count: number): void {
+      const key = normalizeHost(host);
+      write(() => (count > 0 ? stmt.saveRefusals.run(key, count) : stmt.removeRefusals.run(key)));
+    },
+
     restore(now: number): RestoredQueue {
       if (closed || degraded) return { pending: [], leasedExpired: [], stillLeased: 0, parked: 0, cooldowns: [] };
       return batch(() => {
@@ -936,8 +980,15 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
           opened_at: number;
         }>;
         write(() => stmt.dropExpiredCooldowns.run(now));
+        const pauses = (stmt.selPauses.all(now) as unknown as Array<{ host: string; until: number; reason: string; opened_at: number }>).map(
+          (p) => ({ host: p.host, until: p.until, reason: p.reason, openedAt: p.opened_at })
+        );
+        write(() => stmt.dropExpiredPauses.run(now));
+        const refusals = (stmt.selRefusals.all() as unknown as Array<{ host: string; count: number }>).map((r) => ({ host: r.host, count: r.count }));
 
         return {
+          ...(pauses.length > 0 ? { pauses } : {}),
+          ...(refusals.length > 0 ? { refusals } : {}),
           pending: pendingRows.map(toItem),
           leasedExpired: leasedExpiredRows.map((r) => ({
             ...toItem(r),
@@ -1018,6 +1069,9 @@ export function createMemoryQueueStore(
     reapExpiredLeases: () => [],
     saveCooldown: () => {},
     removeCooldown: () => {},
+    savePause: () => {},
+    removePause: () => {},
+    saveRefusals: () => {},
     restore: () => ({ pending: [], leasedExpired: [], stillLeased: 0, parked: 0, cooldowns: [] }),
     counts: () => ({ ...NO_COUNTS }),
     clearAll: () => {},
@@ -1111,15 +1165,24 @@ function salvage(
 ): { carried: number; lost: number } {
   let rows: ItemRow[] = [];
   let cooldowns: Array<{ host: string; until: number; reason: string; opened_at: number }> = [];
+  let pauses: typeof cooldowns = [];
+  let refusals: Array<{ host: string; count: number }> = [];
   try {
     const old = new DatabaseSync(quarantinedPath, { readOnly: true });
     try {
       rows = old.prepare('SELECT * FROM queue_items').all() as unknown as ItemRow[];
-      try {
-        cooldowns = old.prepare('SELECT * FROM host_cooldowns').all() as unknown as typeof cooldowns;
-      } catch {
-        // A missing / unreadable cooldown table must not cost us the items.
-      }
+      // A missing or unreadable table must not cost us the items, nor the tables after it: a file an
+      // older build wrote has no pauses or refusals.
+      const optional = <T>(sql: string, fallback: T): T => {
+        try {
+          return old.prepare(sql).all() as unknown as T;
+        } catch {
+          return fallback;
+        }
+      };
+      cooldowns = optional('SELECT * FROM host_cooldowns', cooldowns);
+      pauses = optional('SELECT * FROM host_pauses', pauses);
+      refusals = optional('SELECT host, count FROM host_refusals', refusals);
     } finally {
       old.close();
     }
@@ -1135,6 +1198,8 @@ function salvage(
     for (const c of cooldowns) {
       into.saveCooldown({ host: c.host, until: c.until, reason: c.reason, openedAt: c.opened_at });
     }
+    for (const p of pauses) into.savePause({ host: p.host, until: p.until, reason: p.reason, openedAt: p.opened_at });
+    for (const r of refusals) into.saveRefusals(r.host, r.count);
   });
   const after = into.counts();
   const carried = after.pending + after.leased + after.parked;

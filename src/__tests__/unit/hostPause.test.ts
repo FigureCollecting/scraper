@@ -7,6 +7,7 @@ import { CLEAN, CLOUDFLARE, MFC, MFC_STORE, MIN, T0, advance, advanceUntil, gaps
 
 jest.mock('../../services/genericScraper', () => ({
   BrowserPool: { getStealthBrowser: jest.fn(), getBrowser: jest.fn(), returnBrowser: jest.fn(), getPoolSize: () => 2, getPoolCapacity: () => 3, reset: jest.fn() },
+  scrapeGeneric: async () => ({ name: 'x' }),
 }));
 jest.mock('../../services/webhookClient', () => ({
   notifyItemSuccess: async () => true, notifyItemFailed: async () => true, notifyItemSkipped: async () => true,
@@ -23,14 +24,20 @@ import { assembleResolve } from '../../driver/assembleResolve';
 import { HostRateLimiter } from '../../driver/hostRateLimiter';
 import { buildProfileRegistry } from '../../driver/profileRegistry';
 import { createHealthRoutes, type HealthDeps } from '../../routes/health';
-import scraperRoutes from '../../routes/scraper';
+import scraperRoutes, { scrapeOnHostClock } from '../../routes/scraper';
 import { ChallengeCooldown, getChallengeCooldown, resetChallengeCooldown } from '../../services/challengeCooldown';
 import { HostClock, parseHostClockScope } from '../../services/hostClock';
-import { sendOnHostClockOrThrow } from '../../services/hostClockSend';
+import { sendOnHostClock, sendOnHostClockOrThrow } from '../../services/hostClockSend';
 import { paceImageBytesByHost } from '../../services/images/imageBytesPacing';
 import type { ImageBytesResult } from '../../services/images/imageBytes';
-import { openQueueStore, type ScrapeQueueStore } from '../../services/queueStore';
+import { QUEUE_DB_FILE, createQueueStore, openQueueStore, type ScrapeQueueStore } from '../../services/queueStore';
 import { RecordFetchStatusError } from '../../services/recordFetchGate';
+import type { FetchFailureReport } from '../../services/failureReporter';
+import { DatabaseSync } from 'node:sqlite';
+import { okWriteStats } from '../helpers/ingestWriteStats';
+import { answerPageOf, trackAnswer } from '../../services/answerCount';
+import { decidePause } from '../../services/gateSignal';
+import { HostHeldError } from '../../services/hostPause';
 
 const SLOW_DOWN = 'Too many requests';
 const rigs: Rig[] = [];
@@ -139,40 +146,218 @@ describe('U1-1, U1-2: a plain 429 holds MFC for Retry-After, then today\'s gap',
   });
 });
 
-describe('U1-3: an MFC 429 leaves the global delay and the other stores alone', () => {
-  it('the other store is sent at the same times as without the 429', async () => {
-    const run = async (answer: RigOptions['answer']) => {
+describe('each further 429 without a clean page doubles the pause, up to 30 minutes', () => {
+  const pausesOf = (rig: Rig) => gapsOf(rig.sendsTo(MFC));
+  const minutes = (...list: number[]) => list.map(m => m * MIN);
+
+  it.each([[undefined], ['600']])('an endless 429 (Retry-After %p) never gets more requests in an hour than with the switch off', async retryAfter => {
+    const run = async (value: string) => {
+      process.env.SCRAPE_HOST_PAUSE = value;
       jest.setSystemTime(T0);
-      const rig = rigOf({ answer });
-      for (let i = 1; i <= 6; i++) rig.enqueue(itemUrl(i));
-      for (let i = 1; i <= 20; i++) rig.enqueue(itemUrl(i, 'other.test'));
-      const delays = new Set<number>();
-      for (let s = 0; s < 40; s++) { delays.add(rig.queue.getStats().currentDelay); await advance(1000); }
-      const { rateLimited } = rig.queue.getStats();
+      const rig = rigOf({ answer: () => tooMany(retryAfter) });
+      for (let i = 1; i <= 100; i++) rig.enqueue(itemUrl(i));
+      await advance(6 * 60 * MIN, 5000);
       rig.queue.stop();
-      return { other: rig.sendsTo('other.test'), rateLimited, highest: Math.max(...delays), start: [...delays][0] };
+      return { rig, perHour: Array.from({ length: 6 }, (_, h) => rig.sends.filter(s => Math.floor(s.at / (60 * MIN)) === h).length) };
     };
-    const clean = await run(() => CLEAN);
-    const limited = await run(url => (url.includes(MFC) ? tooMany() : CLEAN));
-    expect(limited.other.map(s => s.url)).toEqual(clean.other.map(s => s.url));
-    expect(limited.other).toHaveLength(20);
-    // 1 ms: one dispatch at a time, so a figure and an MFC figure due in the same millisecond take turns.
-    for (const [i, send] of limited.other.entries()) expect(Math.abs(send.at - clean.other[i].at)).toBeLessThanOrEqual(1);
-    expect(limited.rateLimited).toBe(false);
-    expect(limited.highest).toBe(limited.start);
+    const off = await run('off');
+    expect(off.perHour).toEqual([30, 20, 20, 20, 20, 20]);
+    const on = await run(MFC);
+    expect(pausesOf(on.rig).slice(0, 7)).toEqual(retryAfter === undefined ? minutes(1, 2, 4, 8, 16, 30, 30) : minutes(10, 10, 10, 10, 16, 30, 30));
+    on.perHour.forEach((sent, hour) => expect(sent).toBeLessThanOrEqual(off.perHour[hour]));
   });
 
-  it('nor does it hold up the recovery of a delay another store raised', async () => {
-    const rig = rigOf({ answer: (url, n) => (url.includes(MFC) || n === 0 ? tooMany() : CLEAN) });
+  it('the pause is the longer of the step and Retry-After', async () => {
+    const rig = rigOf({ answer: script({ 0: tooMany('90'), 1: tooMany('90'), 2: tooMany('900') }) });
+    rig.enqueue(itemUrl(1), { maxRetries: 5 });
+    await advance(30 * MIN);
+    expect(pausesOf(rig)).toEqual([90_000, 120_000, 900_000]);
+  });
+
+  it('a clean page ends the run; a 404 or a 500 does not', async () => {
+    const rig = rigOf({ answer: script({ 0: tooMany(), 1: { status: 404, body: 'gone' }, 2: { status: 500, body: 'x' }, 3: tooMany(), 4: CLEAN, 5: tooMany() }) });
+    for (let i = 1; i <= 8; i++) rig.enqueue(itemUrl(i));
+    await advance(10 * MIN);
+    expect(pausesOf(rig).slice(0, 6)).toEqual([60_000, 6000, 6000, 120_000, 6000, 60_000]);
+  });
+
+  it('time does not end the run', async () => {
+    const rig = rigOf({ answer: () => tooMany() });
+    rig.enqueue(itemUrl(1), { maxRetries: 1 });
+    await advance(30 * 60 * MIN, 60_000);
+    expect(rig.cooldown.isOpen(MFC)).toBe(false);
+    rig.enqueue(itemUrl(2), { maxRetries: 1 });
+    await advance(1000);
+    expect(rig.cooldown.remaining(MFC)).toBeGreaterThan(MIN);
+    expect(rig.cooldown.remaining(MFC)).toBeLessThanOrEqual(2 * MIN);
+  });
+
+  it('a clean page sent before the 429 and landing during the pause does not end the run', async () => {
+    const rig = rigOf({ answer: async url => { if (!url.includes('mode=browse')) return tooMany(); await new Promise(r => setTimeout(r, 20_000)); return CLEAN; } });
+    const listing = catalogOf(rig).catalog('mfc', 1);
+    rig.enqueue(itemUrl(1));
+    await advance(30_000);
+    expect(await listing).toMatchObject({ status: 'ok' });
+    await advance(4 * MIN);
+    expect(pausesOf(rig).slice(1)).toEqual([60_000, 120_000]);
+  });
+
+  it.each([['during the pause', 0], ['long after it', 20 * MIN]])('a restart %s does not end the run, and a clean page ends it on disk too', async (_when, away) => {
+    const dir = tmp();
+    const restart = async (answer: Answer, id: number) => {
+      const store = storeIn(dir);
+      const rig = rigOf({ store, answer: () => answer });
+      rig.queue.restoreFromStore(Date.now());
+      rig.enqueue(itemUrl(id), { maxRetries: 1 });
+      const before = Date.now();
+      await advanceUntil(() => rig.sends.length === 1, 30 * MIN, 1000);
+      await advance(1000);
+      const left = rig.cooldown.remaining(MFC);
+      rig.queue.stop();
+      store.close();
+      jest.setSystemTime(Math.max(Date.now(), before) + away);
+      return Math.ceil(left / MIN);
+    };
+    expect(await restart(tooMany(), 1)).toBe(1);
+    expect(await restart(tooMany(), 2)).toBe(2);
+    expect(await restart(tooMany(), 3)).toBe(4);
+    expect(await restart(CLEAN, 4)).toBe(0);
+    expect(await restart(tooMany(), 5)).toBe(1);
+  });
+
+  it('a queue file moved aside and salvaged hands over the run and the pause', () => {
+    const dir = tmp();
+    const first = storeIn(dir);
+    first.saveRefusals(MFC, 3);
+    first.savePause({ host: MFC, until: T0 + 5 * MIN, reason: 'pause: HTTP 429', openedAt: T0 });
+    first.close();
+    fs.chmodSync(path.join(dir, QUEUE_DB_FILE), 0o444); // the first open fails on a write
+    const salvaged = createQueueStore({ dir });
+    stores.push(salvaged);
+    expect(salvaged.reason).toBe('open_failed_recovered');
+    expect(salvaged.restore(T0)).toMatchObject({ refusals: [{ host: MFC, count: 3 }], pauses: [{ host: MFC, until: T0 + 5 * MIN }] });
+  });
+
+  it('a restart drops a lapsed pause row, keeps an open one, and an older file without the tables loses nothing', () => {
+    const dir = tmp();
+    const first = storeIn(dir);
+    first.savePause({ host: MFC, until: T0 + MIN, reason: 'pause: HTTP 429', openedAt: T0 });
+    first.savePause({ host: 'other.test', until: T0 + 9 * MIN, reason: 'pause: HTTP 429', openedAt: T0 });
+    expect(first.restore(T0 + 2 * MIN).pauses?.map(p => p.host)).toEqual(['other.test']);
+    first.close();
+    const db = new DatabaseSync(path.join(dir, QUEUE_DB_FILE), { readOnly: true });
+    try {
+      expect(db.prepare('SELECT host FROM host_pauses').all()).toEqual([{ host: 'other.test' }]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('the switch turned off during a pause', () => {
+  it('the rest of the pause applies, the figures queued meanwhile wait, then MFC is read again', async () => {
+    const rig = rigOf({ answer: script({ 0: tooMany('600') }) });
+    rig.enqueue(itemUrl(1), { maxRetries: 0 });
+    await advance(MIN);
+    process.env.SCRAPE_HOST_PAUSE = 'off';
+    rig.enqueue(itemUrl(2));
+    expect(await catalogOf(rig).catalog('mfc', 1)).toMatchObject({ status: 'cooldown' });
+    await advance(8 * MIN);
+    expect([rig.sends.length, rig.reports.map(r => r.reasonClass)]).toEqual([1, ['http_429']]);
+    await advance(2 * MIN);
+    expect(rig.sends.map(s => s.url)).toEqual([itemUrl(1), itemUrl(2)]);
+  });
+
+  it.each([['alone', false], ['with a pause beside it', true]])('a stop %s on a host that is not listed still fails its figures, as before', async (_what, paused) => {
+    process.env.SCRAPE_HOST_PAUSE = 'off';
+    const rig = rigOf();
+    rig.cooldown.open(MFC, 'bot check');
+    if (paused) rig.cooldown.hold(MFC, 60 * MIN, 'pause: HTTP 429');
+    rig.enqueue(itemUrl(1));
+    await advance(10_000);
+    expect([rig.sends.length, rig.reports.map(r => r.reasonClass)]).toEqual([0, ['cooldown']]);
+  });
+
+  it('with the switch off, a paused host\'s figures are skipped by the scan, not dispatched and put back', async () => {
+    process.env.SCRAPE_HOST_PAUSE = 'off';
+    const rig = rigOf();
+    rig.cooldown.hold(MFC, MIN, 'pause: HTTP 429');
+    const putBack = jest.spyOn(rig.queue as any, 'addToQueue');
+    rig.enqueue(itemUrl(1));
+    await advance(30_000);
+    expect(putBack.mock.calls.filter(call => call[1] === true)).toEqual([]);
+    await advance(MIN);
+    expect(rig.sends).toHaveLength(1);
+  });
+
+  it('with the switch off, a pause that opens while a figure waits at the gate puts it back', async () => {
+    process.env.SCRAPE_HOST_PAUSE = 'off';
+    const rig = rigOf();
+    jest.spyOn(rig.clock, 'msUntilSendable').mockReturnValueOnce(500);
+    rig.enqueue(itemUrl(1));
+    await advance(100, 100);
+    rig.cooldown.hold(MFC, MIN, 'pause: opened meanwhile');
+    await advance(MIN + 10_000);
+    expect([rig.sends.length, rig.reports, rig.queue.getStats().failed]).toEqual([1, [], 0]);
+  });
+});
+
+it('a pause that opens while a blocking caller waits for its slot stops that send', async () => {
+  const rig = rigOf();
+  const send = () => sendOnHostClock({ host: MFC, caller: 'fetchBody' }, () => rig.transport(itemUrl(9)), { clock: rig.clock, cooldown: rig.cooldown });
+  expect(await send()).toMatchObject({ sent: true });
+  const waiting = send(); // its slot is 6 s away
+  await advance(1000);
+  rig.cooldown.hold(MFC, MIN, 'pause: opened meanwhile');
+  await advance(10_000);
+  expect(await waiting).toEqual({ sent: false, refused: false, reason: 'paused' });
+  expect(rig.sends).toHaveLength(1);
+});
+
+describe('U1-3 (ruled 12-19): the global brake is exactly as on base, the pause only adds waiting', () => {
+  it.each<[string, Answer | Error]>([
+    ['an MFC 429', tooMany()],
+    ['an MFC bot check', { status: 200, body: CLOUDFLARE }],
+    ['a spine 429 after an MFC read', new Error('[unavailable] HTTP 429')],
+    ['a parser error naming Cloudflare', new Error('[EXTRACT] Cloudflare markup, no record')],
+  ])('%s raises the brake as with the switch off', async (_what, refusal) => {
+    const run = async (value: string) => {
+      process.env.SCRAPE_HOST_PAUSE = value;
+      jest.setSystemTime(T0);
+      const spine = refusal instanceof Error ? refusal : undefined;
+      const rig = rigOf({ answer: (url, n) => (url.includes(MFC) && n === 0 && !spine ? (refusal as Answer) : CLEAN) });
+      if (spine) {
+        let first = true;
+        rig.queue.setIngestEmitter({ send: async () => { if (first) { first = false; throw spine; } return okWriteStats(); } });
+      }
+      rig.enqueue(itemUrl(1), { priority: 'HOT' });
+      for (let i = 1; i <= 20; i++) rig.enqueue(itemUrl(i, 'other.test'));
+      const delays: number[] = [];
+      for (let s = 0; s < 40; s++) { await advance(1000); delays.push(rig.queue.getStats().currentDelay); }
+      rig.queue.stop();
+      return { delays, other: rig.sendsTo('other.test').map(s => s.at) };
+    };
+    const off = await run('off');
+    const on = await run(MFC);
+    // The same brake, raised in the same second. Its recovery may come at another time: MFC's own
+    // successes count toward it, and with the switch on they come after the pause.
+    expect(Math.max(...off.delays)).toBeGreaterThan(2067);
+    expect([Math.max(...on.delays), on.delays.indexOf(Math.max(...on.delays))]).toEqual([Math.max(...off.delays), off.delays.indexOf(Math.max(...off.delays))]);
+    // Other stores are not compared send by send here: a paused MFC takes no dispatch turn, so one of
+    // theirs can come a millisecond sooner. hostPauseInvariant.test.ts measures that against base.
+    expect(on.other).toHaveLength(off.other.length);
+  });
+
+  it('an MFC 429 breaks the success run that would lift a brake another store raised, as on base', async () => {
+    const rig = rigOf({ answer: (url, n) => (n === 0 ? tooMany() : CLEAN) });
     for (const id of ['a', 'b', 'c']) rig.enqueue(itemUrl(id, 'other.test'), { priority: 'HOT' });
     await advanceUntil(() => rig.queue.getStats().completed === 2, 60_000);
     expect(rig.queue.getStats().rateLimited).toBe(true);
-    // An MFC 429 lands between the second and the third success (handed over directly, so the order is exact).
     const queue = rig.queue as any;
     const figure = queue.itemFromPersisted({ id: 'x', mfcId: 'x', url: itemUrl(1), priority: 'COLD', attempts: 5, maxRetries: 1, enqueuedAt: T0, state: 'pending' });
     queue.handleFailure(figure, new RecordFetchStatusError({ url: itemUrl(1), transport: 'impersonate', status: 429 }));
     await advanceUntil(() => rig.queue.getStats().completed === 3, 60_000);
-    expect(rig.queue.getStats().rateLimited).toBe(false); // three successes in a row, the 429 not between them
+    expect(rig.queue.getStats().rateLimited).toBe(true);
   });
 });
 
@@ -193,7 +378,7 @@ describe('U1-4, U1-5: a bot check is one request and a 30 minute stop', () => {
     expect(rig.sends).toHaveLength(1);
     expect(rig.cooldown.list()).toEqual([{ host: MFC, remainingMs: MIN, reason: expect.not.stringContaining('pause:') }]);
     expect(rig.cooldown.history()).toMatchObject([{ lastWindowMin: 30, streak: 1, challenged60m: 1 }]);
-    expect(rig.queue.getStats()).toMatchObject({ failed: 1, completed: 0, hot: 0, warm: 2, rateLimited: false });
+    expect(rig.queue.getStats()).toMatchObject({ failed: 1, completed: 0, hot: 0, warm: 2 });
     expect(rig.reports.map(r => r.reasonClass)).toEqual(['challenge']);
     await advance(2 * MIN);
     expect(rig.sends.map(s => s.url)).toEqual([itemUrl(1), itemUrl(2), itemUrl(3)]); // figure 1 is never asked again
@@ -281,7 +466,19 @@ describe('U1-6, U1-7: waiting figures wait', () => {
     rig.enqueue(itemUrl(1));
     await advance(20 * MIN);
     expect(rig.sends.map(s => new URL(s.url).pathname)).toEqual(['/item/1', '/api/1', '/item/1', '/api/1', '/item/1', '/api/1']);
-    expect(rig.queue.getStats()).toMatchObject({ failed: 1, rateLimited: false });
+    expect(rig.queue.getStats()).toMatchObject({ failed: 1 });
+    // A held follow-up is a rate_limited failure: booked as a 429, and it takes the global brake as base would.
+    expect([rig.reports.map(r => r.reasonClass), rig.queue.getStats().rateLimited]).toEqual([['http_429'], true]);
+  });
+
+  it('a figure put back keeps its place among equals (S6)', async () => {
+    const rig = rigOf({ answer: () => CLEAN });
+    jest.spyOn(rig.clock, 'msUntilSendable').mockReturnValueOnce(500);
+    for (let i = 1; i <= 4; i++) rig.enqueue(itemUrl(i)); // all queued in one millisecond: equal scores
+    await advance(100, 100);
+    rig.cooldown.hold(MFC, MIN, 'pause: test');
+    await advance(MIN + 30_000);
+    expect(rig.sends.map(s => s.url)).toEqual([1, 2, 3, 4].map(i => itemUrl(i)));
   });
 });
 
@@ -290,8 +487,12 @@ describe('U1-8: another store keeps its own pace through a 30 minute MFC stop', 
     const rig = rigOf({ answer: url => (url.includes(MFC) ? { status: 403, body: 'no' } : CLEAN) });
     for (let i = 1; i <= 10; i++) rig.enqueue(itemUrl(i));
     for (let i = 1; i <= 20; i++) rig.enqueue(itemUrl(i, 'other.test'));
-    await advance(25_000);
-    expect(gapsOf(rig.sendsTo('other.test'))).toEqual(Array(19).fill(1000));
+    await advance(40_000);
+    // The bot check raises today's global brake (2894 ms) for a few sends, then the store is at its own 1 s again.
+    const gaps = gapsOf(rig.sendsTo('other.test'));
+    expect(gaps).toHaveLength(19);
+    expect(gaps.every(g => g >= 1000 && g <= 2894)).toBe(true);
+    expect(gaps.slice(-15)).toEqual(Array(15).fill(1000));
     expect(rig.sendsTo(MFC)).toHaveLength(1);
   });
 
@@ -304,7 +505,8 @@ describe('U1-8: another store keeps its own pace through a 30 minute MFC stop', 
     const gaps = gapsOf(rig.sendsTo('other.test'));
     expect(gaps).toHaveLength(19);
     expect(gaps[0]).toBeLessThanOrEqual(5000);
-    expect(gaps.slice(1)).toEqual(Array(18).fill(1000));
+    expect(gaps.every(g => g >= 1000 && g <= 5000)).toBe(true);
+    expect(gaps.slice(-15)).toEqual(Array(15).fill(1000));
   });
 });
 
@@ -344,24 +546,76 @@ describe('U1-9: a restart keeps the rest of the window', () => {
     expect(after.cooldown.streak(MFC)).toBe(1);
   });
 
-  it('a saved pause with an absurd end is cut to 30 minutes; a clean read drops the saved row', async () => {
+  it('a saved pause with an absurd end is cut to 30 minutes, a lapsed one is skipped; a clean read drops the saved row', async () => {
     const removed: string[] = [];
-    const cooldown = new ChallengeCooldown({ now: () => Date.now(), persistence: { saveCooldown: () => undefined, removeCooldown: host => { removed.push(host); } } });
-    expect(cooldown.restore([{ host: MFC, until: T0 + 900 * MIN, openedAt: T0, reason: 'pause: HTTP 429' }])).toBe(1);
+    const cooldown = new ChallengeCooldown({ now: () => Date.now(), persistence: { saveCooldown: () => undefined, removeCooldown: () => undefined, removePause: host => { removed.push(host); } } });
+    expect(cooldown.restorePauses([{ host: MFC, until: T0 + 900 * MIN, openedAt: T0, reason: 'pause: HTTP 429' }, { host: 'a.test', until: T0, openedAt: T0 - MIN, reason: 'pause: HTTP 429' }])).toBe(1);
     expect(cooldown.remaining(MFC)).toBe(30 * MIN);
+    expect(cooldown.pauses()).toHaveLength(1);
     jest.setSystemTime(T0 + 31 * MIN);
+    expect(cooldown.pauses()).toEqual([]); // lapsed, though still in memory
     expect(cooldown.clear(MFC)).toBe(false); // no stop was open
     expect(removed).toEqual([MFC]);
-    expect(cooldown.pauses()).toEqual([]);
   });
 
-  it('a hold during a live stop leaves the stop\'s saved row alone', () => {
-    const saved: string[] = [];
-    const cooldown = new ChallengeCooldown({ now: () => Date.now(), windowMs: MIN, persistence: { saveCooldown: e => { saved.push(e.reason); }, removeCooldown: () => undefined } });
-    cooldown.open(MFC, 'bot check');
+  it('clearing a host ends a pause that is still running, in memory and on disk', () => {
+    const removed: string[] = [];
+    const cooldown = new ChallengeCooldown({ now: () => Date.now(), persistence: { saveCooldown: () => undefined, removeCooldown: () => undefined, removePause: host => { removed.push(host); } } });
     cooldown.hold(MFC, 10 * MIN, 'pause: HTTP 429');
-    expect(saved).toEqual(['bot check']);
-    expect(cooldown.remaining(MFC)).toBe(10 * MIN);
+    expect(cooldown.clear(MFC)).toBe(false);
+    expect([cooldown.remaining(MFC), cooldown.pauses(), removed]).toEqual([0, [], [MFC]]);
+  });
+
+  it('a pause that starts during a stop is saved, beside the stop\'s own row (S4)', async () => {
+    const dir = tmp();
+    const store = storeIn(dir);
+    const cooldown = new ChallengeCooldown({ now: () => Date.now(), persistence: store });
+    cooldown.open(MFC, 'bot check');
+    jest.setSystemTime(T0 + 28 * MIN);
+    cooldown.hold(MFC, 30 * MIN, 'pause: HTTP 429');
+    store.close();
+    jest.setSystemTime(T0 + 29 * MIN);
+    const restored = storeIn(dir).restore(Date.now());
+    const after = new ChallengeCooldown({ now: () => Date.now() });
+    after.restore(restored.cooldowns);
+    after.restorePauses(restored.pauses ?? []);
+    expect([after.isStopped(MFC), after.remaining(MFC)]).toEqual([true, 29 * MIN]);
+  });
+});
+
+describe('S1: a pause is saved in its own table, which an older build never reads', () => {
+  it('the cooldown table holds no row for it, so the old reader fails no figure', async () => {
+    const dir = tmp();
+    const store = storeIn(dir);
+    const rig = rigOf({ store, answer: script({ 0: tooMany('600') }) });
+    for (let i = 1; i <= 3; i++) rig.enqueue(itemUrl(i));
+    await advance(MIN);
+    rig.queue.stop();
+    store.close();
+    const db = new DatabaseSync(path.join(dir, QUEUE_DB_FILE), { readOnly: true });
+    try {
+      expect(db.prepare('SELECT host FROM host_cooldowns').all()).toEqual([]); // what the old build reads
+      expect((db.prepare('SELECT host, reason FROM host_pauses').all() as any[]).map(r => [r.host, r.reason])).toEqual([[MFC, expect.stringMatching(/^pause:/)]]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('the setting removed and the scraper restarted during a pause: its figures wait, none fails', async () => {
+    const dir = tmp();
+    const store = storeIn(dir);
+    const before = rigOf({ store, answer: script({ 0: tooMany('600') }) });
+    for (let i = 1; i <= 5; i++) before.enqueue(itemUrl(i));
+    await advance(MIN);
+    before.queue.stop();
+    store.close();
+    process.env.SCRAPE_HOST_PAUSE = 'off';
+    const after = rigOf({ store: storeIn(dir) });
+    after.queue.restoreFromStore(Date.now());
+    await advance(8 * MIN);
+    expect([after.sends.length, after.queue.getStats().failed, after.reports]).toEqual([0, 0, []]);
+    await advance(2 * MIN);
+    expect(after.sends.map(s => s.url).sort()).toEqual([1, 2, 3, 4, 5].map(i => itemUrl(i)).sort());
   });
 });
 
@@ -572,9 +826,17 @@ it('POST /scrape on a held host answers 503 with the rest of the pause, and send
     const res = await request(express().use(express.json()).use('/', scraperRoutes)).post('/scrape').send({ url: itemUrl(1), config: {} });
     expect(res.status).toBe(503);
     expect(Number(res.headers['retry-after'])).toBeGreaterThan(290);
+    expect(res.body.message).toMatch(/^\[HOST-PAUSE\] myfigurecollection\.net is paused or stopped after it refused us; \d+ s left, nothing was sent$/);
   } finally {
     resetChallengeCooldown();
   }
+});
+
+it('POST /scrape is counted (status none: the generic scrape reports no status)', async () => {
+  const clock = new HostClock(parseHostClockScope('off'));
+  clock.setFloorSource(() => 1000);
+  const sent = await scrapeOnHostClock(itemUrl(1), {}, { clock });
+  expect([sent.sent, clock.view(Date.now()).hosts[0].answers?.figure]).toEqual([true, { none: 1, timeout: 0, network: 0 }]);
 });
 
 describe('the switch', () => {
@@ -597,24 +859,140 @@ describe('the switch', () => {
   });
 });
 
-it('lookup: a 429 or a 403 from a pause host stops it like any other caller', async () => {
+it('lookup: a 429 or a 403 from a pause host stops it like any other caller, and is never parsed', async () => {
   process.env.SCRAPE_HOST_PAUSE = 'shop.test';
   const shop = { siteId: 'shop', name: 'shop', domains: ['shop.test'], rateLimit: { domain: 'shop.test', baseDelayMs: 0, minDelayMs: 0, maxDelayMs: 1, backoffMultiplier: 2, recoveryDivisor: 2, successThreshold: 3 }, requiresBrowser: false, allowedCookies: [], retrieval: { bySearch: { urlTemplate: 'https://shop.test/?q={q}', scope: 'listed' as const } } };
-  // The 200's parser throws: the store fails, and its one answer is still counted once.
-  for (const [answer, remaining] of [[tooMany('300'), 300_000], [{ status: 403, body: 'no' }, 30 * MIN], [new Error('ECONNRESET'), 0], [{ status: 200, body: CLEAN }, 0]] as Array<[Answer, number]>) {
+  // [answer, pause or stop left, the failure row, whether the parser runs]. The last parser throws: one answer, counted once.
+  const cases: Array<[Answer, number, string | undefined, boolean]> = [
+    [tooMany('300'), 300_000, 'http_429', false],
+    [{ status: 403, body: 'no' }, 30 * MIN, 'challenge', false],
+    [new Error('ECONNRESET'), 0, 'network', false],
+    [{ status: 200, body: CLEAN }, 0, 'parse', true],
+  ];
+  for (const [answer, remaining, row, parsed] of cases) {
     const cooldown = new ChallengeCooldown({ now: () => Date.now() });
     const clock = new HostClock(parseHostClockScope('off'));
     clock.setFloorSource(() => 1000);
+    const parser = jest.fn(() => { throw new Error('no candidates here'); });
+    const rows: FetchFailureReport[] = [];
     const lookup = assembleLookup({
       profiles: buildProfileRegistry([shop as never]),
-      getRulesetForUrl: () => ({ extractCandidates: () => { throw new Error('no candidates here'); } }) as any,
+      getRulesetForUrl: () => ({ extractCandidates: parser }) as any,
       fetchSearch: async () => '',
       fetchSearchDetail: async () => { if (answer instanceof Error) throw answer; return answer as any; },
       challengeCooldown: cooldown,
       hostClock: clock,
+      reportFailure: async report => { rows.push(report); },
     });
     expect(await lookup.lookup('x')).toMatchObject({ failed: ['shop'], results: [] });
-    expect(cooldown.remaining('shop.test')).toBe(remaining);
+    expect([cooldown.remaining('shop.test'), rows.map(r => r.reasonClass), parser.mock.calls.length > 0]).toEqual([remaining, [row], parsed]);
     expect(clock.view(Date.now()).hosts[0].answers?.other).toEqual({ timeout: 0, network: 0, [answer instanceof Error ? 'network' : (answer as any).status]: 1 });
   }
+});
+
+describe('S3: the challenger\'s surviving mutants', () => {
+  it('page kinds: every list caller is a list page, and only /item/<digits> is an MFC figure', () => {
+    const page = (path: string, caller: any) => answerPageOf(new URL(`https://${MFC}${path}`), caller);
+    expect(['catalogListing', 'catalogSeed', 'catalogRotating'].map(caller => page('/item/1', caller))).toEqual(['list', 'list', 'list']);
+    expect([page('/item/12', 'queue'), page('/item/12/', 'resolve'), page('/item/browse/top/', 'queue'), page('/item/12x', 'queue')]).toEqual(['figure', 'figure', 'other', 'other']);
+    expect(answerPageOf(new URL('https://other.test/p/1'), 'queue')).toBe('figure');
+  });
+
+  it.each([0, 99, 600, 1e9, Number.NaN, 2.5])('a status of %p is counted as none', status => {
+    const noted: any[] = [];
+    const answer = trackAnswer({ clock: { noteAnswer: (_host, a) => { noted.push(a.status); } }, url: itemUrl(1), caller: 'queue' });
+    answer.sent(false);
+    answer.answered(status);
+    expect(noted).toEqual(['none']);
+  });
+
+  it('a host no store declares is never counted nor logged, even when the switch names it', () => {
+    process.env.SCRAPE_HOST_PAUSE = `${MFC},unknown.test`;
+    const clock = new HostClock(parseHostClockScope(MFC), MFC);
+    clock.setFloorSource(host => (host === MFC ? 6000 : undefined));
+    clock.noteAnswer('unknown.test', { page: 'other', status: 200, caller: 'image', ms: 1, waited: false });
+    expect([clock.view(T0).hosts.map(h => [h.host, h.answers]), answerLines()]).toEqual([[[MFC, undefined]], []]);
+  });
+
+  it.each<[string, () => Promise<ImageBytesResult>, string]>([
+    ['throws', async () => { throw new Error('ECONNRESET'); }, 'network'],
+    ['times out', async () => ({ ok: false, reason: 'timeout' }) as ImageBytesResult, 'timeout'],
+  ])('a main-host image that %s is counted', async (_what, fetcher, key) => {
+    const rig = rigOf();
+    const images = paceImageBytesByHost(async () => { rig.sends.push({ at: 0, url: 'image' }); return fetcher(); }, new HostRateLimiter(() => undefined), { cooldown: rig.cooldown, hostClock: rig.clock });
+    await images(`https://${MFC}/?image=1`).catch(() => undefined);
+    expect(answersOf(rig).other[key]).toBe(1);
+  });
+
+  it('a follow-up whose transport throws is counted as network', async () => {
+    const extractAsync = async (_html: string, url: string, ctx: any) => {
+      await ctx.scraping.fetchBody(`https://${MFC}/api/1`).catch(() => undefined);
+      return { source: { site: 'mfc', itemId: '1', url, extractedAt: '', rulesetVersion: '1' }, fields: { name: 'x' }, warnings: [] };
+    };
+    const rig = rigOf({ specs: [{ ...MFC_STORE, extractAsync }], answer: url => (url.includes('/api/') ? new Error('ECONNRESET') : CLEAN) });
+    rig.enqueue(itemUrl(1));
+    await advance(10_000, 250);
+    expect(answersOf(rig).other).toEqual({ timeout: 0, network: 1 });
+  });
+
+  it('a ruleset\'s own page navigation that meets a Cloudflare page opens the stop', async () => {
+    const extractAsync = async (_html: string, url: string, ctx: any) => {
+      await ctx.scraping.scrapePage(`https://${MFC}/api/1`);
+      return { source: { site: 'mfc', itemId: '1', url, extractedAt: '', rulesetVersion: '1' }, fields: { name: 'x' }, warnings: [] };
+    };
+    const rig = rigOf({ specs: [{ ...MFC_STORE, extractAsync }], answer: url => (url.includes('/api/') ? CLOUDFLARE : CLEAN) });
+    rig.enqueue(itemUrl(1));
+    await advance(10_000, 250);
+    expect(rig.cooldown.list()).toEqual([expect.objectContaining({ host: MFC, remainingMs: expect.any(Number) })]);
+  });
+
+  it('/resolve: a transport error is counted; a Cloudflare page opens the stop once', async () => {
+    const rig = rigOf();
+    const pages = [() => { throw new Error('ECONNRESET'); }, () => ({ html: CLOUDFLARE, statusCode: 200 })];
+    const resolve = assembleResolve({ profiles: buildProfileRegistry(rig.registry.allStores()), getRulesetForUrl: url => rig.registry.getRulesetForUrl(url), fetchDetail: async () => pages.shift()!(), challengeCooldown: rig.cooldown, hostClock: rig.clock });
+    const resolved = resolve.resolve('mfc', ['1', '2']);
+    await advance(20_000);
+    expect(await resolved).toMatchObject({ failed: ['1', '2'] });
+    expect([answersOf(rig).figure, rig.cooldown.history()[0].challenged60m]).toEqual([{ timeout: 0, network: 1, 200: 1 }, 1]);
+  });
+
+  it('a held host makes the throwing send form throw HostHeldError', async () => {
+    const rig = rigOf();
+    rig.cooldown.hold(MFC, MIN, 'pause: test');
+    await expect(sendOnHostClockOrThrow({ host: MFC, caller: 'fetchBody' }, () => rig.transport(itemUrl(9)), { clock: rig.clock, cooldown: rig.cooldown })).rejects.toBeInstanceOf(HostHeldError);
+  });
+
+  it('a blocking caller with no veto still sends to a host that is not listed, cooling or not, as before', async () => {
+    const rig = rigOf();
+    rig.cooldown.open('other.test', 'bot check');
+    expect(await sendOnHostClock({ host: 'other.test', caller: 'fetchBody' }, () => rig.transport(itemUrl(1, 'other.test')), { clock: rig.clock, cooldown: rig.cooldown })).toMatchObject({ sent: true });
+  });
+
+  it('a 403 marks a stored cookie stale', async () => {
+    const rig = rigOf({ answer: () => ({ status: 403, body: 'no' }) });
+    const markStale = jest.fn(() => true);
+    const catalog = assembleCatalog({ profiles: buildProfileRegistry(rig.registry.allStores()), getRulesetForUrl: url => rig.registry.getRulesetForUrl(url), fetchSearch: async () => '', fetchSearchDetail: url => rig.transport(url), challengeCooldown: rig.cooldown, hostClock: rig.clock, cfCookieStore: { cookiesFor: () => ({ a: 'b' }), userAgentFor: () => undefined, markStale, markFresh: jest.fn() } as any });
+    await catalog.catalog('mfc', 1);
+    expect(markStale).toHaveBeenCalledWith(MFC, 'impersonate', 'HTTP 403 via impersonate transport');
+  });
+
+  it('a Retry-After date is read against the register\'s own clock', () => {
+    const now = T0 + 60 * MIN;
+    const cooldown = new ChallengeCooldown({ now: () => now });
+    decidePause({ cooldown, store: { cookiesFor: () => undefined } as any }, { url: itemUrl(1), host: MFC, lane: 'impersonate', status: 429, retryAfter: new Date(now + 10 * MIN).toUTCString() });
+    expect(cooldown.remaining(MFC)).toBe(10 * MIN);
+  });
+
+  it('a figure put back while the global brake is on does not spend the brake\'s slot', async () => {
+    const rig = rigOf();
+    rig.queue.triggerRateLimit();
+    jest.spyOn(rig.clock, 'msUntilSendable').mockReturnValueOnce(500);
+    rig.enqueue(itemUrl(1));
+    await advance(100, 100);
+    rig.cooldown.hold(MFC, 10 * MIN, 'pause: test');
+    await advance(500, 100);
+    rig.enqueue(itemUrl(1, 'other.test'));
+    await advance(400, 100);
+    expect(rig.sendsTo('other.test')).toHaveLength(1);
+  });
 });

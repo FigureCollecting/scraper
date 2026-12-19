@@ -883,6 +883,7 @@ export class ScrapeQueue {
     for (const row of restored.leasedExpired) if (this.adoptPersisted(row, true)) leasedExpired++;
     const cooldowns =
       restored.cooldowns.length > 0 ? this.getChallengeCooldownStore().restore(restored.cooldowns) : 0;
+    if (restored.pauses || restored.refusals) this.getChallengeCooldownStore().restorePauses(restored.pauses ?? [], restored.refusals);
 
     this.parkedCount = restored.parked;
     this.storeRestoredAt = new Date(now).toISOString();
@@ -1903,7 +1904,8 @@ export class ScrapeQueue {
     return anchors;
   }
 
-  private addToQueue(item: QueueItem): void {
+  /** `ahead`: a figure put back after a hold goes before its equals, back into the place it left. */
+  private addToQueue(item: QueueItem, ahead = false): void {
     const queue = this.getQueueForPriority(item.priority);
 
     // Check queue size limit
@@ -1917,7 +1919,7 @@ export class ScrapeQueue {
     // Sort by priority score within the queue
     const score = this.calculateItemScore(item);
     const insertIndex = queue.findIndex(existing =>
-      this.calculateItemScore(existing) < score
+      ahead ? this.calculateItemScore(existing) <= score : this.calculateItemScore(existing) < score
     );
 
     if (insertIndex === -1) {
@@ -2147,7 +2149,7 @@ export class ScrapeQueue {
       } catch (error: any) {
         if (error instanceof HeldBeforeSend) {
           fastFailedOnCooldown = true; // nothing was sent: no pacing slot used
-          this.addToQueue(item);
+          this.addToQueue(item, true);
           this.store.fail(item.id, item.retryCount, item.errorType);
           return;
         }
@@ -2252,11 +2254,11 @@ export class ScrapeQueue {
     // Fail the item immediately with a typed ChallengeCooldownError (→ challenge_cooldown: not
     // retried, never the cookie-session-pause path). Expiry: once `until` passes, isOpen is false and
     // the fetch below proceeds normally.
-    // A pause host's figure is not failed: it goes back to wait (HeldBeforeSend).
+    // A held figure is not failed: it goes back to wait (HeldBeforeSend).
     const cooldown = this.getChallengeCooldownStore();
     for (;;) {
       if (host !== undefined && cooldown.isOpen(host)) {
-        if (hostPause().covers(host)) throw new HeldBeforeSend();
+        if (this.waitsForHost(host)) throw new HeldBeforeSend();
         const minsLeft = Math.max(1, Math.ceil(cooldown.remaining(host) / 60_000));
         console.warn(`[COOLDOWN] skipped ${sanitizeForLog(item.url)} (${host} cooling, ${minsLeft} min left)`);
         cooldown.recordSkip(host);
@@ -2668,6 +2670,15 @@ export class ScrapeQueue {
     return clock.lastSendWaited(host);
   }
 
+  /**
+   * Whether this closed host's figures wait in their place instead of failing: on a SCRAPE_HOST_PAUSE
+   * host, and on any host whose only window is a pause. A pause outlives the switch being turned off, and
+   * then its figures wait too: U1 only ever adds waiting. A stop on a host off the list fails them, as before.
+   */
+  private waitsForHost(host: string): boolean {
+    return hostPause().covers(host) || this.getChallengeCooldownStore().isPausedOnly(host);
+  }
+
   private getNextProcessableItem(now: number): QueueItem | null {
     // Top the working set up from disk BEFORE scanning: reap leases a dead process never released,
     // and page in parked rows if the tiers have drained below the caps. A no-op on today's traffic.
@@ -2713,7 +2724,8 @@ export class ScrapeQueue {
         if (host !== undefined) {
           // A pause host whose window is open: the figure keeps its place. Asked BEFORE acquireHostSlot,
           // which would book a slot for a figure that is not going.
-          if (pause.covers(host) && challengeCooldown.isOpen(host)) {
+          // An unlisted host is asked only about a pause, so its own cooldown checks are as on base.
+          if (pause.covers(host) ? challengeCooldown.isOpen(host) : challengeCooldown.isPausedOnly(host)) {
             hostPacedCount++;
             minHostWaitMs = Math.min(minHostWaitMs, challengeCooldown.remaining(host), HELD_RECHECK_MS);
             continue;
@@ -2938,14 +2950,10 @@ export class ScrapeQueue {
       durationMs,
     });
 
-    // A pause host's 429 or bot check already closed that host (decidePause), so it moves nothing global:
-    // neither the delay every store shares nor the success streak that recovers it.
-    const host = this.hostOf(item.url);
-    const closedItsOwnHost = errorType === 'rate_limited' && host !== undefined && hostPause().covers(host);
-
-    // Handle rate limiting specially
+    // Handle rate limiting specially. A pause host's 429 or bot check takes this brake exactly as on base:
+    // its pause or stop only adds waiting on top.
     if (errorType === 'rate_limited') {
-      if (!closedItsOwnHost) this.handleRateLimit();
+      this.handleRateLimit();
 
       // Log rate limit event for rate-limit analysis
       const isCloudflare = error.message.toLowerCase().includes('cloudflare');
@@ -2961,7 +2969,7 @@ export class ScrapeQueue {
     // network (the host was cooling, so nothing was fetched), so it is NEUTRAL to the adaptive lane:
     // resetting the streak on it would let a trickle of same-host cooling items block the recovery a
     // real challenge escalated, holding the ×1.4 backoff + rateLimited flag open for the whole window.
-    if (errorType !== 'challenge_cooldown' && !closedItsOwnHost) {
+    if (errorType !== 'challenge_cooldown') {
       this.consecutiveSuccesses = 0;
     }
 
