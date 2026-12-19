@@ -1,7 +1,7 @@
 /**
  * adaptivePace — SCRAPE_ADAPTIVE_PACE (U2): MFC's figure pages paced by an adaptive gap, OFF by default.
  *
- *   SCRAPE_ADAPTIVE_PACE="myfigurecollection.net=5000:30000@1"   host=floorMs:ceilingMs@arm
+ *   SCRAPE_ADAPTIVE_PACE="<MFC's host>=5000:30000@1"   host=floorMs:ceilingMs@arm (the README names the host)
  *
  * Unset, `off` or invalid: every host keeps its fixed gap (MFC 6000 ms), exactly as before. The host must
  * also be on the shared clock (SCRAPE_HOST_CLOCK), be a pause host (SCRAPE_HOST_PAUSE), have its list pages
