@@ -27,6 +27,7 @@ const DEFAULT_WINDOW_MS = 30 * 60_000;
  * every few hours instead of two an hour.
  */
 const DEFAULT_MAX_ESCALATED_MS = 6 * 60 * 60_000;
+import { hostPause } from './hostPause.js';
 /**
  * A streak wears off after this long with no challenge past the window's end — 24 hours. A host that
  * challenges once a week is treated as challenging for the first time, not climbing to 6 h, while a
@@ -92,6 +93,25 @@ function resolveGateThresholdFromEnv(): number {
   if (raw === undefined || raw.trim() === '') return DEFAULT_GATE_FAILURE_THRESHOLD;
   return validThreshold(Number(raw));
 }
+
+/** A pause's reason starts with this, so it never reads as a stop's. */
+export const PAUSE_REASON_PREFIX = 'pause:';
+
+/** The first pause after a plain 429, doubled by each further one; and the longest, also for a restored row. */
+const FIRST_PAUSE_MS = 60_000;
+export const MAX_PAUSE_MS = 30 * 60_000;
+
+/** Clean pages in a row that end a run of 429s: one clean page between two 429s is how a rate limit looks. U2's 20. */
+export const CLEAN_PAGES_TO_END_RUN = 20;
+
+/**
+ * How long a trial send keeps the host to itself when its answer never reaches a decision (a transport
+ * error, a timeout): the longest fetch budget there is (IMPIT_TIMEOUT's ceiling).
+ */
+export const TRIAL_LEASE_MS = 120_000;
+
+/** A saved count outside 1..this is a corrupt row. */
+export const MAX_SAVED_REFUSALS = 1000;
 
 /** Host key normalization — lowercase, trimmed, `www.` stripped (matches ProfileRegistry). */
 export function normalizeHost(host: string): string {
@@ -169,6 +189,16 @@ function withinHour(times: readonly number[], now: number): number[] {
 export interface CooldownPersistence {
   saveCooldown(entry: CooldownEntry): void;
   removeCooldown(host: string): void;
+  /**
+   * A pause and a host's run of plain 429s are kept apart from the cooldowns, in rows an older build
+   * never reads: to it a pause is no stop. Optional, so a sink without them keeps pauses in memory only.
+   */
+  savePause?(entry: CooldownEntry): void;
+  removePause?(host: string): void;
+  /** Keep a host's run of plain 429s (0 = over). Apart from its pause, which can lapse before the run ends. */
+  saveRefusals?(host: string, count: number): void;
+  /** Keep (true) or drop (false) a host's owed trial after a stop. */
+  saveTrial?(host: string, owed: boolean): void;
 }
 
 export interface ChallengeCooldownOptions {
@@ -210,6 +240,17 @@ export class ChallengeCooldownError extends Error {
  */
 export class ChallengeCooldown {
   private readonly entries = new Map<string, CooldownEntry>();
+  /**
+   * Per-host PAUSES ({@link hold}), kept apart from `entries`: a pause closes the host to every caller
+   * like a stop, but it is no challenge, so it has no streak, no history and no place in `list()`.
+   */
+  private readonly holds = new Map<string, CooldownEntry>();
+  /** Per-host run of plain 429s with no clean page in between: each one doubles the pause ({@link pauseFor429}). */
+  private readonly refusals = new Map<string, number>();
+  /** Clean pages in a row since a host's last 429 (endRefusals). */
+  private readonly cleanRuns = new Map<string, number>();
+  /** Hosts owing a trial after a stop, to the end of the trial send's lease (0 = none out). */
+  private readonly trials = new Map<string, number>();
   private readonly now: () => number;
   private readonly windowMs: number;
   private readonly maxWindowMs: number;
@@ -331,9 +372,157 @@ export class ChallengeCooldown {
       skips: withinHour(prev?.skips ?? [], now),
     });
     this.persist((p) => p.saveCooldown(entry));
+    // SCRAPE_HOST_PAUSE: every stop on a listed host, whatever opened it, owes one first when it ends.
+    if (hostPause().covers(key)) this.requireTrial(key);
     // eslint-disable-next-line no-console
     console.warn(`[COOLDOWN] opened ${key} for ${Math.round(windowMs / 60_000)} min (streak ${streak}, ${reason})`);
     return entry;
+  }
+
+  /**
+   * One more plain 429 from `host`: pause it for 60 s, doubled for each 429 since its last clean page, up to
+   * 30 min; or for `askedMs` (its Retry-After) when that is longer. Only {@link endRefusals} ends the run:
+   * no time and no restart does, so a host that refuses everything is asked twice an hour at most.
+   */
+  pauseFor429(host: string, askedMs: number, reason: string): void {
+    const key = normalizeHost(host);
+    const before = this.refusals.get(key) ?? 0;
+    // A count that is not a whole number in range (it cannot be, after restorePauses) starts a new run.
+    const count = (Number.isSafeInteger(before) && before > 0 && before <= MAX_SAVED_REFUSALS ? before : 0) + 1;
+    this.refusals.set(key, count);
+    this.cleanRuns.delete(key);
+    this.persist((p) => p.saveRefusals?.(key, count));
+    const step = Math.min(MAX_PAUSE_MS, FIRST_PAUSE_MS * 2 ** Math.min(count - 1, 10));
+    this.hold(key, Math.max(askedMs, step), reason);
+  }
+
+  /**
+   * One more clean page from `host`. {@link CLEAN_PAGES_TO_END_RUN} in a row end its run of 429s; a 429
+   * starts the count again. A page landing while the host is closed was sent before the 429: not counted.
+   * The count is not saved: a restart asks for a whole new string, which leans slower.
+   */
+  endRefusals(host: string): void {
+    const key = normalizeHost(host);
+    if (!this.refusals.has(key) || this.isOpen(key)) return;
+    const clean = (this.cleanRuns.get(key) ?? 0) + 1;
+    if (clean < CLEAN_PAGES_TO_END_RUN) {
+      this.cleanRuns.set(key, clean);
+      return;
+    }
+    this.cleanRuns.delete(key);
+    this.refusals.delete(key);
+    this.persist((p) => p.saveRefusals?.(key, 0));
+  }
+
+  /**
+   * ONE FIRST after a stop (SCRAPE_HOST_PAUSE). From the stop's opening until a clean page, the host owes a
+   * trial: once the window ends, one send at a time, each one waiting for the answer of the last, until one
+   * is clean. A fresh bot check on the trial opens the next stop, doubled by the streak as before. Saved.
+   */
+  requireTrial(host: string): void {
+    const key = normalizeHost(host);
+    const known = this.trials.has(key);
+    this.trials.set(key, 0);
+    if (!known) this.persist((p) => p.saveTrial?.(key, true));
+  }
+
+  /** Whether a trial send to `host` is out, so nothing else may go (read only). */
+  trialBusy(host: string): boolean {
+    const leaseUntil = this.trials.get(normalizeHost(host));
+    return leaseUntil !== undefined && leaseUntil > this.now();
+  }
+
+  /**
+   * At the instant of a send to `host`: true if it may go. With a trial owed, the first send claims it and
+   * every other send is refused until its answer settles it ({@link settleTrial}) or its lease runs out.
+   */
+  claimTrial(host: string): boolean {
+    const key = normalizeHost(host);
+    const leaseUntil = this.trials.get(key);
+    if (leaseUntil === undefined) return true;
+    const now = this.now();
+    if (leaseUntil > now) return false;
+    this.trials.set(key, now + TRIAL_LEASE_MS);
+    return true;
+  }
+
+  /** An answer from `host` was decided: whatever it was, the trial send is over (the next one may go). */
+  settleTrial(host: string): void {
+    const key = normalizeHost(host);
+    if (this.trials.has(key)) this.trials.set(key, 0);
+  }
+
+  /** A clean page from `host` ends its trial, unless the host is closed (the page was sent before the stop). */
+  endTrial(host: string): void {
+    const key = normalizeHost(host);
+    if (!this.trials.has(key) || this.isOpen(key)) return;
+    this.trials.delete(key);
+    this.persist((p) => p.saveTrial?.(key, false));
+  }
+
+  /**
+   * Take over the pauses, the runs of 429s and the trials a previous process saved (startup). A lapsed pause
+   * is skipped and a pause ends 30 min from now at the latest, whatever its row says. Nothing is written
+   * back. Returns how many pauses were loaded.
+   */
+  restorePauses(
+    pauses: readonly CooldownEntry[],
+    refusals: readonly { host: string; count: number }[] = [],
+    trials: readonly string[] = [],
+  ): number {
+    const now = this.now();
+    let loaded = 0;
+    for (const pause of pauses) {
+      if (pause.until <= now) continue;
+      const key = normalizeHost(pause.host);
+      this.holds.set(key, { ...pause, host: key, until: Math.min(pause.until, now + MAX_PAUSE_MS) });
+      loaded++;
+    }
+    // The store reads only valid counts, and pauseFor429 starts a new run from any other.
+    for (const { host, count } of refusals) this.refusals.set(normalizeHost(host), count);
+    for (const host of trials) this.trials.set(normalizeHost(host), 0);
+    return loaded;
+  }
+
+  /**
+   * PAUSE `host` for `ms` (SCRAPE_HOST_PAUSE: a plain 429). `isOpen` and `remaining` then stop every
+   * caller exactly as a stop does, but the streak and the history do not move. It never shortens a longer
+   * window, and it is saved in its own row, so a restart keeps it, during a stop too.
+   * `reason` starts with {@link PAUSE_REASON_PREFIX}.
+   */
+  hold(host: string, ms: number, reason: string): void {
+    const key = normalizeHost(host);
+    if (this.remaining(key) >= ms) return;
+    const now = this.now();
+    const entry: CooldownEntry = { host: key, until: now + ms, reason, openedAt: now };
+    this.holds.set(key, entry);
+    this.persist((p) => p.savePause?.(entry));
+    // eslint-disable-next-line no-console
+    console.warn(`[COOLDOWN] paused ${key} for ${Math.round(ms / 1000)} s (${reason})`);
+  }
+
+  /** What is left of `key`'s pause. A clock set back restarts it, so it never outlives its own length. */
+  private holdRemaining(key: string): number {
+    const hold = this.holds.get(key);
+    if (hold === undefined) return 0;
+    const now = this.now();
+    if (now < hold.openedAt) {
+      hold.until = now + (hold.until - hold.openedAt);
+      hold.openedAt = now;
+    }
+    return Math.max(0, hold.until - now);
+  }
+
+  /** The open pauses (what /health/detailed lists as `hostPauses`). */
+  pauses(): CooldownView[] {
+    return [...this.holds.values()]
+      .map(({ host, reason }) => ({ host, remainingMs: this.holdRemaining(host), reason }))
+      .filter((pause) => pause.remainingMs > 0);
+  }
+
+  /** This register's time (the injected clock): what a Retry-After date is measured against. */
+  time(): number {
+    return this.now();
   }
 
   /** base × 2^(streak-1), capped at the max. The exponent is bounded so a long streak cannot overflow. */
@@ -346,17 +535,27 @@ export class ChallengeCooldown {
     return this.streaks.get(normalizeHost(host)) ?? 0;
   }
 
-  /** Whether `host` is currently cooling (an entry exists and has not yet reached `until`). */
+  /** Whether `host` is currently cooling: its stop or its pause has not yet reached `until`. */
   isOpen(host: string): boolean {
+    return this.remaining(host) > 0;
+  }
+
+  /** Whether `host` has a pause running and no stop: a window only SCRAPE_HOST_PAUSE opened. */
+  isPausedOnly(host: string): boolean {
+    return this.holdRemaining(normalizeHost(host)) > 0 && !this.isStopped(host);
+  }
+
+  /** Whether `host`'s challenge stop is live, whatever its pause says. */
+  isStopped(host: string): boolean {
     const entry = this.entries.get(normalizeHost(host));
     return entry !== undefined && this.now() < entry.until;
   }
 
   /** Milliseconds left before `host` clears, or 0 if not open / already expired. */
   remaining(host: string): number {
-    const entry = this.entries.get(normalizeHost(host));
-    if (entry === undefined) return 0;
-    return Math.max(0, entry.until - this.now());
+    const key = normalizeHost(host);
+    const entry = this.entries.get(key);
+    return Math.max(0, entry === undefined ? 0 : entry.until - this.now(), this.holdRemaining(key));
   }
 
   /**
@@ -366,6 +565,7 @@ export class ChallengeCooldown {
   clear(host: string): boolean {
     const key = normalizeHost(host);
     this.streaks.delete(key);
+    if (this.holds.delete(key)) this.persist((p) => p.removePause?.(key));
     if (!this.entries.delete(key)) return false;
     // Every entry has a history row (open and restore write both), so this read always finds one.
     this.hostHistory.get(key)!.clearedAt = this.now();
@@ -388,7 +588,7 @@ export class ChallengeCooldown {
     const key = normalizeHost(host);
     const count = (this.gateFailures.get(key) ?? 0) + 1;
     this.gateFailures.set(key, count);
-    if (count < this.gateFailureThreshold || this.isOpen(key)) return { count };
+    if (count < this.gateFailureThreshold || this.isStopped(key)) return { count };
     return { count, opened: this.open(key, `${count} consecutive gate failures (${reason})`) };
   }
 

@@ -1,15 +1,27 @@
 import express from 'express';
 import { scrapeGeneric, BrowserPool } from '../services/genericScraper.js';
 import { sanitizeForLog, sanitizeObjectForLog } from '../utils/security.js';
+import { getChallengeCooldown } from '../services/challengeCooldown.js';
+import { getHostClock } from '../services/hostClock.js';
+import { trackAnswer } from '../services/answerCount.js';
 import { sendOnHostClock, type ClockedSendDeps, type ClockedSendResult } from '../services/hostClockSend.js';
 
 /**
  * The legacy /scrape route's in-process fetch on the shared per-host clock (QB-U30b caller 'scrape'):
  * on a clocked store host it waits for the host's next slot and runs the send block; a slot past the
- * wait cap is refused (nothing fetched). Any other host is fetched at once, as before.
+ * wait cap is refused (nothing fetched). Any other host is fetched at once, as before. Its answer is
+ * counted, as status `none`: the generic scrape reports no status, so a 429 or a 403 here closes nothing.
  */
-export function scrapeOnHostClock(url: string, config: unknown, deps: ClockedSendDeps = {}): Promise<ClockedSendResult<Awaited<ReturnType<typeof scrapeGeneric>>>> {
-  return sendOnHostClock({ host: new URL(url).hostname, caller: 'scrape' }, () => scrapeGeneric(url, config as Parameters<typeof scrapeGeneric>[1]), deps);
+export async function scrapeOnHostClock(url: string, config: unknown, deps: ClockedSendDeps = {}): Promise<ClockedSendResult<Awaited<ReturnType<typeof scrapeGeneric>>>> {
+  const answer = trackAnswer({ clock: deps.clock ?? getHostClock(), url, caller: 'scrape' });
+  try {
+    const sent = await sendOnHostClock({ host: new URL(url).hostname, caller: 'scrape', onSent: answer.sent }, () => scrapeGeneric(url, config as Parameters<typeof scrapeGeneric>[1]), deps);
+    answer.answered(undefined);
+    return sent;
+  } catch (error) {
+    answer.failed(error);
+    throw error;
+  }
 }
 
 const router = express.Router();
@@ -50,11 +62,15 @@ router.post('/scrape', async (req, res) => {
 
     const sent = await scrapeOnHostClock(url, config);
     if (!sent.sent) {
-      const waitMs = sent.refused ? sent.waitMs : 0;
+      // Not refused by its slot = the host is held (SCRAPE_HOST_PAUSE): the wait is the rest of its window.
+      const host = sanitizeForLog(new URL(url).hostname);
+      const waitMs = sent.refused ? sent.waitMs : getChallengeCooldown().remaining(new URL(url).hostname);
       res.set('Retry-After', String(Math.max(1, Math.ceil(waitMs / 1000))));
       return res.status(503).json({
         success: false,
-        message: `[HOST-CLOCK] ${sanitizeForLog(new URL(url).hostname)} refused a scrape send: its slot is ${waitMs} ms away, past the wait cap`,
+        message: sent.refused
+          ? `[HOST-CLOCK] ${host} refused a scrape send: its slot is ${waitMs} ms away, past the wait cap`
+          : `[HOST-PAUSE] ${host} is paused or stopped after it refused us; ${Math.ceil(waitMs / 1000)} s left, nothing was sent`,
       });
     }
     const scrapedData = sent.value;

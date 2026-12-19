@@ -33,7 +33,8 @@ import type { ListingPage, RetrievalCapability, RotatingSeedList, SearchFetch, S
 import type { FetchBodyOutcome } from '../services/engineServices/capturingFetch.js';
 import { declaredLastPage, getMaxPagesGuard, type MaxPagesGuard } from '../services/maxPagesGuard.js';
 import { sendOnHostClock, type ClockedSendResult } from '../services/hostClockSend.js';
-import type { HostClockCaller } from '../services/hostClock.js';
+import { getHostClock, type HostClockCaller } from '../services/hostClock.js';
+import { trackAnswer } from '../services/answerCount.js';
 import { resolveCatalogStoreTimeoutMs } from './catalogStoreTimeout.js';
 
 export { resolveCatalogStoreTimeoutMs } from './catalogStoreTimeout.js';
@@ -277,18 +278,31 @@ export function assembleCatalog(services: CatalogServices): Catalog {
    * crawler's 75 s request keeps its margin. A slot past the wait cap is refused, and so is a send a
    * challenge cooldown closed while it waited: both answer `cooldown`, which the crawler reads as "stop
    * this store for the pass" (no request is sent). Off the clock: fetched at once, as before.
+   * Each fetch's answer, or its transport error, is counted (answerCount).
    */
-  const onClock = <T>(host: string, caller: HostClockCaller, fetch: (ms: number) => Promise<T>): Promise<ClockedSendResult<T>> =>
+  const onClock = async (url: string, host: string, caller: HostClockCaller, fetch: (ms: number) => Promise<FetchBodyOutcome>): Promise<ClockedSendResult<FetchBodyOutcome>> => {
+    const answer = trackAnswer({ clock: services.hostClock ?? getHostClock(), url, caller });
+    try {
+      const sent = await sendWithin(host, caller, fetch, answer.sent);
+      if (sent.sent) answer.answered(gateOutcomeOf(sent.value).status);
+      return sent;
+    } catch (err) {
+      answer.failed(err);
+      throw err;
+    }
+  };
+  const sendWithin = <T>(host: string, caller: HostClockCaller, fetch: (ms: number) => Promise<T>, onSent: (waited: boolean) => void): Promise<ClockedSendResult<T>> =>
     sendOnHostClock(
       {
         host,
         caller,
+        onSent,
         budgetMs: timeoutMs,
         ...(caller === 'catalogListing' ? { latency: 'listing' as const } : {}),
         veto: () => (cd.isOpen(host) ? 'cooling' : undefined),
       },
       ms => fetch(ms ?? timeoutMs),
-      services.hostClock ? { clock: services.hostClock } : {},
+      { ...(services.hostClock ? { clock: services.hostClock } : {}), cooldown: cd },
     );
   /** A send the clock did not make: `cooldown` with the wait it refused, or the cooldown that vetoed it. */
   const notSent = (host: string, out: Exclude<ClockedSendResult<unknown>, { sent: true }>) => {
@@ -344,7 +358,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
     const transport = services.profiles.searchTransportFor(caps.domains[0] ?? host);
     let gate: ReturnType<typeof gateOutcomeOf>;
     try {
-      const sent = await onClock(host, label === 'seed' ? 'catalogSeed' : 'catalogRotating', ms => withTimeout(fetch(url, transport), ms, `${label} list fetch`));
+      const sent = await onClock(url, host, label === 'seed' ? 'catalogSeed' : 'catalogRotating', ms => withTimeout(fetch(url, transport), ms, `${label} list fetch`));
       if (!sent.sent) return notSent(host, sent);
       gate = gateOutcomeOf(sent.value);
     } catch (err) {
@@ -365,6 +379,8 @@ export function assembleCatalog(services: CatalogServices): Catalog {
     // status-blind body proves nothing either way. Neither marks the host FRESH.
     const lane = transport.transport ?? 'http';
     const verdict = observeGate({ cooldown: cd, store: cfStore }, { url, host, lane, searchFetch: transport, ...gate });
+    // A pause host's bot check without a Cloudflare body (its header, or a plain 403): the stop is open.
+    if (verdict === 'challenge') return fail('challenge page', { failure: 'deterministic', blocked: true });
     if (upstream !== undefined && upstream >= 400) {
       const blocked = upstream === 401 || upstream === 403 || upstream === 429;
       const failure = upstream >= 500 || upstream === 429 ? 'transient' : 'deterministic';
@@ -525,7 +541,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         // primary domain exactly as /lookup does — the listing may live on a sibling host (api.)
         // the store's domains don't list. BOUNDED so a hung / CF-stalled store fails, not stalls.
         const transport = services.profiles.searchTransportFor(caps.domains[0] ?? host);
-        const sent = await onClock(host, 'catalogListing', ms =>
+        const sent = await onClock(url, host, 'catalogListing', ms =>
           withTimeout(services.fetchSearchDetail ? services.fetchSearchDetail(url, transport) : services.fetchSearch(url, transport), ms, 'catalog fetch'),
         );
         if (!sent.sent) return { ...notSent(host, sent), siteId };
@@ -552,8 +568,9 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         const verdict = observeGate({ cooldown: cd, store: cfStore }, { url, host, lane, searchFetch: transport, ...gate });
         // HONEST LISTING, as for a challenge: a refused gate is not a catalog page — parsing it would
         // pose the store as "end of catalog". Report it failed; the strike above already counted.
-        if (verdict === 'gate_failure') {
-          const reason = gateFailureReason(gate, lane);
+        // So is a pause host's bot check or 429, which has already closed the host.
+        if (verdict === 'gate_failure' || verdict === 'challenge' || verdict === 'held') {
+          const reason = verdict === 'gate_failure' ? gateFailureReason(gate, lane) : verdict === 'held' ? 'store answered 429' : 'challenge page';
           // eslint-disable-next-line no-console
           console.warn(`[catalog] ${sanitizeForLog(siteId)} page ${pageNo} failed: ${reason}`);
           return { status: 'failed', siteId, reason };

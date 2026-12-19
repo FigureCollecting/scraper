@@ -67,6 +67,7 @@
 import { resolveCatalogStoreTimeoutMs } from '../driver/catalogStoreTimeout.js';
 import { deriveStream, type Rng } from './poolSelect.js';
 import { getProcessSeed } from './processSeed.js';
+import { hostPause } from './hostPause.js';
 import { isBareHostname, normalizeSelectHost, parseHostSelect, type HostSelect, type HostSelectMode } from './hostSelect.js';
 
 /** Env var naming the hosts on the shared clock: `off` (default) | `all` | `all,-host,...` | `host,host,...`. */
@@ -226,6 +227,24 @@ export interface HostClockOptions {
   warnings?: string[];
 }
 
+/** The kinds of page answers are counted under (answerCount.answerPageOf). */
+export type AnswerPage = 'figure' | 'list' | 'other';
+
+/** One answer to a request sent to a store, or the transport error that came instead. */
+export interface StoreAnswer {
+  page: AnswerPage;
+  /** The HTTP status; `none` when the lane saw none. */
+  status: number | 'none' | 'timeout' | 'network';
+  caller: HostClockCaller;
+  /** From the send to the answer. */
+  ms: number;
+  /** The clock had held this send back (an observed send's `constrained`). */
+  waited: boolean;
+}
+
+/** A host's answers by status since `since`, the process clock's start: totals, never a trailing hour. */
+export type AnswerTotals = Record<AnswerPage, Record<string, number>> & { since: string };
+
 /** One store host in /health/detailed's hostClock block: its sends in the trailing 60 minutes. */
 export interface HostClockHostView {
   host: string;
@@ -253,6 +272,8 @@ export interface HostClockHostView {
   lookupP95Ms60m: number;
   /** ISO time of the host's last send, null if it never sent. */
   lastSendAt: string | null;
+  /** Its answers by page kind and status since the process started; absent until the first one. */
+  answers?: AnswerTotals;
 }
 
 /** /health/detailed's hostClock block. */
@@ -302,6 +323,8 @@ export class HostClock {
   private readonly refusals = new Map<string, Noted<HostClockCaller>[]>();
   private readonly latencies = new Map<string, Record<HostClockLatencyKind, Noted<number>[]>>();
   private readonly streams = new Map<string, Rng>();
+  private readonly answers = new Map<string, AnswerTotals>();
+  private readonly startedAt = new Date().toISOString();
   private readonly scope: HostSelect;
   private floorSource: HostFloorSource | null = null;
 
@@ -547,6 +570,27 @@ export class HostClock {
     this.lastObserved.set(key, sentAt);
   }
 
+  /** Whether the clock had held back the host's latest observed send. Ask in the same step as its recordSend. */
+  lastSendWaited(host: string): boolean {
+    return this.observed.get(normalizeClockHost(host))?.at(-1)?.constrained === true;
+  }
+
+  /**
+   * Count one answer (or transport error) of a store host, and log it on a SCRAPE_HOST_PAUSE host. The
+   * line holds no address, id or header text. Report each request once (answerCount.trackAnswer).
+   */
+  noteAnswer(host: string, answer: StoreAnswer): void {
+    const key = normalizeClockHost(host);
+    if (!this.isStoreHost(key)) return;
+    const none = () => ({ timeout: 0, network: 0 });
+    const totals = this.answers.get(key) ?? { since: this.startedAt, figure: none(), list: none(), other: none() };
+    const counts: Record<string, number> = totals[answer.page];
+    counts[answer.status] = (counts[answer.status] ?? 0) + 1;
+    this.answers.set(key, totals);
+    if (!hostPause().covers(key)) return;
+    console.log(`[ANSWER] host=${key} page=${answer.page} status=${answer.status} ms=${Math.max(0, Math.round(answer.ms))} caller=${answer.caller} waited=${answer.waited ? 1 : 0}`);
+  }
+
   /** One host's line of the block at `now`: the trailing hour of its observed sends. */
   private hostView(key: string, now: number): HostClockHostView {
     const floorMs = this.floorSource?.(key) ?? 0;
@@ -571,6 +615,7 @@ export class HostClock {
     for (const refusal of this.refusals.get(key) ?? []) if (inWindow(refusal.at)) clockRefusals60m[refusal.value] += 1;
     const samples = (kind: HostClockLatencyKind) => (this.latencies.get(key)?.[kind] ?? []).filter(s => inWindow(s.at)).map(s => s.value);
     const last = this.lastObserved.get(key);
+    const answers = this.answers.get(key);
     return {
       host: key,
       floorMs,
@@ -584,6 +629,7 @@ export class HostClock {
       listingFetchP99Ms60m: percentile(samples('listing'), 0.99),
       lookupP95Ms60m: percentile(samples('lookup'), 0.95),
       lastSendAt: last === undefined ? null : new Date(last).toISOString(),
+      ...(answers !== undefined ? { answers } : {}),
     };
   }
 

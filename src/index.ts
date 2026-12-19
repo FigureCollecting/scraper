@@ -13,6 +13,7 @@ import { createHealthRoutes } from './routes/health.js';
 import { getChallengeCooldown } from './services/challengeCooldown.js';
 import { getCfCookieStore } from './services/cookieJar.js';
 import { getHostClock, startHostClockSummary } from './services/hostClock.js';
+import { hostPause } from './services/hostPause.js';
 import { getMaxPagesGuard } from './services/maxPagesGuard.js';
 import { announcePoolDispatch, getPoolDispatch } from './services/poolDispatch.js';
 import { LOOKUP_MIN_FETCH_MS, resolveLookupStoreTimeoutMs } from './driver/assembleLookup.js';
@@ -62,6 +63,7 @@ app.use('/', createHealthRoutes({
   getBrowserPoolHealth: () => BrowserPool.getHealth(),
   listChallengeCooldowns: () => getChallengeCooldown().list(),
   listChallengeHistory: () => getChallengeCooldown().history(),
+  listHostPauses: () => getChallengeCooldown().pauses(),
   listCfCookies: () => getCfCookieStore().view(),
   getResidentialEgress: () => residentialEgressView(),
   getBrowserLane: () => browserLaneView(),
@@ -147,6 +149,9 @@ async function startServer(): Promise<void> {
     const lookupBudget = { budgetMs: resolveLookupStoreTimeoutMs(process.env), minFetchMs: LOOKUP_MIN_FETCH_MS };
     for (const line of hostClock.bootLines(registry.allStores().flatMap(store => store.domains ?? []), lookupBudget)) console.log(line);
     startHostClockSummary(hostClock);
+    // SCRAPE_HOST_PAUSE (default off): the hosts a 429 or a bot check holds while their figures wait.
+    for (const warning of hostPause().warnings) console.warn(warning);
+    console.log(hostPause().describe());
     // Mount the cross-store buy-decision search (GET /lookup) now that the registry is populated.
     // Each store fetches via the transport its `searchFetch` declares (http / impersonate / browser);
     // http + impersonate use the engine defaults, and the `browser` transport is backed here by the

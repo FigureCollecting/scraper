@@ -42,6 +42,7 @@ import { sanitizeForLog } from '../../utils/security.js';
 import { resolvePrime } from '../sessionPrime.js';
 import { isCloudflareChallenge } from './challengeDetect.js';
 import { getCfCookieStore, type CfCookieSource } from '../cookieJar.js';
+import type { BlockSignals } from '../blockSignals.js';
 
 /**
  * What a non-browser lane answers with. A transport may return the BARE BODY (every fetcher written
@@ -50,7 +51,7 @@ import { getCfCookieStore, type CfCookieSource } from '../cookieJar.js';
  * `impitFetchBody` the search fan-out and /resolve share untouched while the ingest path rides the
  * status-aware variants of the very same fetchers.
  */
-export interface FetchBodyDetail {
+export interface FetchBodyDetail extends BlockSignals {
   body: string;
   /** Upstream HTTP status, when the lane observed one. */
   status?: number;
@@ -70,9 +71,10 @@ export function detailOf(outcome: FetchBodyOutcome): FetchBodyDetail {
  * The metadata fields of a {@link CapturingFetchResult}, each present ONLY when the lane really
  * observed it: a status a real response can carry (100-599, never a defensive read's 0 / NaN /
  * sentinel) and a non-empty final URL. Absent beats fabricated — the record gate reads absence as
- * "nothing known", never as 200, and the ledger echoes what is here verbatim.
+ * "nothing known", never as 200, and the ledger echoes what is here verbatim. The two block-signal
+ * headers pass through as the lane read them (blockSignals).
  */
-function metaFields(detail: { status?: number; finalUrl?: string }): Pick<CapturingFetchResult, 'status' | 'finalUrl'> {
+function metaFields(detail: { status?: number; finalUrl?: string } & BlockSignals): Pick<CapturingFetchResult, 'status' | 'finalUrl' | 'retryAfter' | 'mitigated'> {
   const status =
     typeof detail.status === 'number' && Number.isInteger(detail.status) && detail.status >= 100 && detail.status <= 599
       ? detail.status
@@ -81,10 +83,12 @@ function metaFields(detail: { status?: number; finalUrl?: string }): Pick<Captur
   return {
     ...(status !== undefined ? { status } : {}),
     ...(finalUrl !== undefined ? { finalUrl } : {}),
+    ...(detail.retryAfter !== undefined ? { retryAfter: detail.retryAfter } : {}),
+    ...(detail.mitigated !== undefined ? { mitigated: detail.mitigated } : {}),
   };
 }
 
-export interface CapturingFetchResult {
+export interface CapturingFetchResult extends BlockSignals {
   html: string;
   /**
    * Set true ONLY when the lane received a Cloudflare challenge/block interstitial instead of the

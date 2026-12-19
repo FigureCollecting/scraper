@@ -26,7 +26,10 @@ import { isCloudflareChallenge } from '../services/engineServices/challengeDetec
 import { getChallengeCooldown, type ChallengeCooldown } from '../services/challengeCooldown.js';
 import { sanitizeForLog } from '../utils/security.js';
 import type { ProfileRegistry } from './profileRegistry.js';
-import type { HostClock } from '../services/hostClock.js';
+import { getHostClock, type HostClock } from '../services/hostClock.js';
+import { trackAnswer } from '../services/answerCount.js';
+import { getCfCookieStore } from '../services/cookieJar.js';
+import { decidePause } from '../services/gateSignal.js';
 import { sendOnHostClock } from '../services/hostClockSend.js';
 import type { ExtractContext, ExtractedData, ExtractionRuleset, SearchFetch } from '@figurecollecting/scraper-plugin-contract';
 
@@ -193,11 +196,15 @@ export function assembleResolve(services: ResolveServices): Resolve {
             // shared clock and runs the send block, so it is spaced from the queue, the images and every
             // other caller, not only from this call's previous fetch. A slot past the wait cap, or a
             // cooldown that opened while it waited, leaves the id in `cooldown`, unfetched.
+            const answer = trackAnswer({ clock: services.hostClock ?? getHostClock(), url, caller: 'resolve', now });
             const sent = await sendOnHostClock(
-              { host, caller: 'resolve', veto: () => (cd.isOpen(host) ? 'cooling' : undefined) },
+              { host, caller: 'resolve', veto: () => (cd.isOpen(host) ? 'cooling' : undefined), onSent: answer.sent },
               fetchDetail,
-              { ...(services.hostClock ? { clock: services.hostClock } : {}), now, sleep },
-            );
+              { ...(services.hostClock ? { clock: services.hostClock } : {}), now, sleep, cooldown: cd },
+            ).catch((err: unknown) => {
+              answer.failed(err);
+              throw err;
+            });
             if (!sent.sent) {
               // eslint-disable-next-line no-console
               console.warn(`[HOST-CLOCK] ${sanitizeForLog(url)} left alone: ${sent.refused ? `its slot is ${sent.waitMs} ms away` : `${host} began cooling while it waited`}`);
@@ -205,15 +212,20 @@ export function assembleResolve(services: ResolveServices): Resolve {
               continue;
             }
             page = sent.value;
+            answer.answered(page.statusCode);
           }
           const { html, statusCode } = page;
           // A detail body that IS a Cloudflare challenge is NOT a confirm — the browser lane never
           // sets a `challenge` flag, so detect it on the body here: OPEN the host's cooldown (so the
           // queue and the lookup fan-out then leave it alone) and fail THIS id. Checked BEFORE the
           // status gate so a 200 interstitial that rendered opens the cooldown too, not only a 5xx.
-          if (isCloudflareChallenge(html)) {
+          const challenge = isCloudflareChallenge(html);
+          // A pause host's refusal (a challenge, a 403, a 429) is decided where every caller's is.
+          const decided =
+            host === undefined ? undefined : decidePause({ cooldown: cd, store: getCfCookieStore() }, { url, host, lane: 'browser', status: statusCode, challenge });
+          if (challenge) {
             // fetchDetail is the pooled BROWSER lane, so the browser floor applies.
-            if (host !== undefined) cd.open(host, 'detail challenge page', 'browser');
+            if (host !== undefined && decided === undefined) cd.open(host, 'detail challenge page', 'browser');
             throw new Error('detail fetch returned a Cloudflare challenge page');
           }
           // A 4xx/5xx page (gone / error) is NOT a confirm — extract would happily parse the error

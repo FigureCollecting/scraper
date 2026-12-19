@@ -12,6 +12,7 @@ import { isCloudflareChallenge, isCloudflarePlainTextBlock } from './engineServi
 import { processHostClockPacer, type HostClockPacer } from './hostClockSend.js';
 import { getCfCookieStore, type CfCookieSource } from './cookieJar.js';
 import { normalizeHost } from './challengeCooldown.js';
+import { blockSignalsOf } from './blockSignals.js';
 
 /** Default impersonation profile. A LIVE TUNABLE — chrome110 already went stale to Cloudflare; keep recent. */
 export const DEFAULT_PROFILE = 'chrome151';
@@ -279,6 +280,7 @@ async function readDetail(res: ImpitResponseLike): Promise<FetchBodyDetail> {
     body,
     ...(typeof res.status === 'number' ? { status: res.status } : {}),
     ...(typeof res.url === 'string' && res.url !== '' ? { finalUrl: res.url } : {}),
+    ...blockSignalsOf(res.headers),
   };
 }
 

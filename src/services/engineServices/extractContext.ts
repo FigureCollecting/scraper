@@ -41,7 +41,7 @@ import {
   type SiteConfig,
   type PluginLogger,
 } from '@figurecollecting/scraper-plugin-contract';
-import { DEFAULT_POST_CONTENT_TYPE, type CapturingFetch, type FetchRequest } from './capturingFetch.js';
+import { DEFAULT_POST_CONTENT_TYPE, laneOf, type CapturingFetch, type FetchRequest } from './capturingFetch.js';
 import { sanitizeForLog } from '../../utils/security.js';
 import type { EngineScrapePageOptions } from './scrapingService.js';
 import {
@@ -50,8 +50,13 @@ import {
   resolveBrowserLaneOptions,
   withoutDeclaredEgress,
 } from '../residentialEgress.js';
-import type { HostClock } from '../hostClock.js';
+import { getHostClock, type HostClock } from '../hostClock.js';
 import { sendOnHostClockOrThrow } from '../hostClockSend.js';
+import { trackAnswer } from '../answerCount.js';
+import { getChallengeCooldown, type ChallengeCooldown } from '../challengeCooldown.js';
+import { getCfCookieStore, type CfCookieStoreLike } from '../cookieJar.js';
+import { decidePause, type GateOutcome } from '../gateSignal.js';
+import { isCloudflareChallenge } from './challengeDetect.js';
 
 /**
  * Default courtesy gap (ms) when a store profile declares no `rateLimit.baseDelayMs` — should be
@@ -113,6 +118,8 @@ export interface BuildExtractContextOptions {
    * defaults to the process clock (SCRAPE_HOST_CLOCK; off by default); tests inject one.
    */
   hostClock?: HostClock;
+  /** Where a SCRAPE_HOST_PAUSE host's refusal of a follow-up is recorded (default: the process registers). */
+  gate?: { cooldown: ChallengeCooldown; store: CfCookieStoreLike };
 }
 
 /** Lowercased, `www.`-stripped hostname; `undefined` on an unparseable URL (never throws). */
@@ -126,6 +133,11 @@ export function safeHostname(url: string): string | undefined {
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** What a passed-through page navigation answered (the browser lane surfaces no header). */
+function pageOutcome(page: ScrapePageResult): Omit<GateOutcome, 'body'> {
+  return { status: page?.statusCode, challenge: isCloudflareChallenge(page?.html) };
 }
 
 function notSupported(member: string): () => never {
@@ -260,16 +272,25 @@ export function buildExtractContext(options: BuildExtractContextOptions): Extrac
    * A ruleset's in-extraction request to a store host (fetchBody, and the scrapePage /
    * scrapePageStealth passthroughs) on the shared per-host clock as caller 'fetchBody' (QB-U30b): on a
    * clocked host it waits for the host's next slot and runs the send block; a slot past the wait cap
-   * rejects with a HostClockRefusedError; any other host is sent at once, as before.
+   * rejects with a HostClockRefusedError; any other host is sent at once, as before. Its answer is
+   * counted, and a pause host's refusal closes the host (decidePause); the ruleset still gets the answer.
    */
-  const onClock = <T>(url: string, send: () => Promise<T>): Promise<T> => {
+  const onClock = async <T>(url: string, send: () => Promise<T>, outcomeOf: (answer: T) => Omit<GateOutcome, 'body'>): Promise<T> => {
     const host = safeHostname(url);
     if (host === undefined) return send();
-    return sendOnHostClockOrThrow({ host, caller: 'fetchBody' }, send, {
-      ...(options.hostClock ? { clock: options.hostClock } : {}),
-      now,
-      sleep,
-    });
+    const clock = options.hostClock ?? getHostClock();
+    const gate = options.gate ?? { cooldown: getChallengeCooldown(), store: getCfCookieStore() };
+    const tracker = trackAnswer({ clock, url, caller: 'fetchBody', now });
+    try {
+      const answer = await sendOnHostClockOrThrow({ host, caller: 'fetchBody', onSent: tracker.sent }, send, { clock, now, sleep, cooldown: gate.cooldown });
+      const outcome = outcomeOf(answer);
+      tracker.answered(outcome.status);
+      decidePause(gate, { ...outcome, url, host, lane: laneOf(options.searchFetch) });
+      return answer;
+    } catch (error) {
+      tracker.failed(error);
+      throw error;
+    }
   };
 
   const lastFetchedAt = options.lastFetchedAt ?? new Map<string, number>();
@@ -292,11 +313,11 @@ export function buildExtractContext(options: BuildExtractContextOptions): Extrac
       // refused request never costs the host a slot.
       scrapePage: async (url, pageOptions) => {
         const lane = withLaneOptions(url, pageOptions);
-        return onClock(url, () => options.scraping.scrapePage(url, lane));
+        return onClock(url, () => options.scraping.scrapePage(url, lane), pageOutcome);
       },
       scrapePageStealth: async (url, pageOptions) => {
         const lane = withLaneOptions(url, pageOptions);
-        return onClock(url, () => options.scraping.scrapePageStealth(url, lane));
+        return onClock(url, () => options.scraping.scrapePageStealth(url, lane), pageOutcome);
       },
       browserFetch: notSupported('browserFetch'),
       withBrowser: notSupported('withBrowser'),
@@ -327,6 +348,7 @@ export function buildExtractContext(options: BuildExtractContextOptions): Extrac
             ...(cookies ? { cookies } : {}),
             ...(request ? { request } : {}),
           }),
+          answer => answer,
         );
         if (targetHost !== undefined) {
           lastFetchedAt.set(targetHost, now());
