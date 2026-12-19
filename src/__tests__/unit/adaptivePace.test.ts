@@ -31,7 +31,6 @@ import { QUEUE_DB_FILE, createMemoryQueueStore, openQueueStore, type ScrapeQueue
 const HOUR = 60 * MIN;
 const report = (what: string, value: unknown) => process.stdout.write(`[U2] ${what}: ${JSON.stringify(value)}\n`);
 const timeout = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
-const figureSends = (sends: readonly Send[]) => sends.filter(s => isFigurePage(s.url));
 const urlOf = (s: Send) => new URL(s.url);
 
 const dirs: string[] = [];
@@ -319,15 +318,19 @@ describe('U2-1 and U2-2: the floor, for every caller', () => {
   it.each([0, 2000])('jitter %i ms: no two MFC sends closer than the floor (500 in the variable = 3000), and 6000 next to any non-figure send', async jitterMs => {
     live = paceRig({ raw: `${MFC}=500:30000@1`, jitterMs });
     expect(live.warnings.join('\n')).toMatch(/floor 500 ms is under 3000 ms/);
-    for (let i = 1; i <= 400; i++) live.rig.enqueue(itemUrl(i));
+    // Queue items that are NOT figure pages ride along: a list under /item/ must keep 6000 too.
+    for (let i = 1; i <= 400; i++) live.rig.enqueue(i % 40 === 0 ? `https://${MFC}/item/browse/top/?p=${i}` : itemUrl(i));
     for (let s = 0; s < 40 * 60; s++) {
       if (s % 120 === 7) void live.catalog.catalog('mfc', 1 + s).catch(() => undefined);
+      if (s % 300 === 61) void live.catalog.seed('mfc', 'top').catch(() => undefined);
       if (s % 90 === 33) void live.image(`https://${MFC}/?image=${s}`).catch(() => undefined);
       await advance(1000);
     }
     const sends = live.rig.sendsTo(MFC);
     const gaps = gapsOf(sends);
-    const nextToOther = gaps.filter((_g, i) => !isFigurePage(sends[i].url) || !isFigurePage(sends[i + 1].url));
+    const figure = (s: Send) => /^\/item\/\d+\/?$/.test(urlOf(s).pathname); // independent of the code under test
+    const nextToOther = gaps.filter((_g, i) => !figure(sends[i]) || !figure(sends[i + 1]));
+    expect(sends.filter(s => urlOf(s).pathname === '/item/browse/top/').length).toBeGreaterThan(10);
     report(`jitter ${jitterMs}: sends, min gap, min gap next to a non-figure send, pace gap at the end`, [sends.length, Math.min(...gaps), Math.min(...nextToOther), live.pace.gapMs(MFC)]);
     expect(live.pace.gapMs(MFC)).toBe(3000); // the floor was reached, so it was tested
     expect(nextToOther.length).toBeGreaterThan(20);
@@ -449,9 +452,11 @@ describe('U2-5: three attempts, spread out', () => {
     live.rig.enqueue(itemUrl(1));
     await advance(9 * MIN);
     expect(live.rig.sendsTo(MFC)).toHaveLength(1);
+    // Two items: the first restarts the loop, the second is the one a 10 minute timer would hold (U1's P4).
     live.rig.enqueue(itemUrl(1, 'other.test'));
+    live.rig.enqueue(itemUrl(2, 'other.test'));
     await advance(10_000);
-    expect(live.rig.sendsTo('other.test')).toHaveLength(1); // the wait does not hold other stores
+    expect(live.rig.sendsTo('other.test')).toHaveLength(2); // the wait does not hold other stores
     await advance(70_000);
     const sends = live.rig.sendsTo(MFC);
     report('second attempt after (ms)', sends[1].at - sends[0].at);
@@ -705,7 +710,8 @@ describe('U2-12 and U2-14: restart and the observer', () => {
     clock.setPace({ covers: () => false, sendCap: () => undefined, view: () => undefined });
     clock.settle('other.test', 0, 500);
     clock.recordSend('other.test', 'queue', 0);
-    clock.recordSend('other.test', 'queue', 700);
+    clock.settle('other.test', 700, 500);
+    clock.recordSend('other.test', 'queue', 700); // under the store's floor of 1000, whatever the settle said
     const host = clock.view(1000).hosts[0];
     expect(host.underFloor60m).toBe(1);
     expect(host).not.toHaveProperty('pace');

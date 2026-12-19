@@ -62,6 +62,23 @@ describe.each(Object.entries({ ...KINDS, ...NO_MFC_FIGURES }))('%s', (name, kind
   });
 });
 
+/**
+ * The pace on with MFC figures queued: the other store sends the same requests, each no earlier than on
+ * develop. It is not always byte-identical: the queue is serial, so when MFC's figures go at other times (or
+ * wait out their 10 minutes after a failure) the other store's turns shift, later only (measured: 3 of 16
+ * kinds, timeouts, network errors and the 429 on every 5th send).
+ */
+describe.each(Object.entries(KINDS))('%s, the pace on', (name, kind) => {
+  it('the other store: the same requests, the n-th never earlier than on develop', async () => {
+    const { sends, on } = await withPace(kind, ON, DURABLE, true);
+    const was = base[`deployed: ${name}`].other;
+    expect(on).toBe(true);
+    expect(sends.other.map(([, what]) => what).sort()).toEqual(was.map(([, what]) => what).sort());
+    sends.other.forEach(([at], n) => expect(at).toBeGreaterThanOrEqual(was[n][0]));
+    process.stdout.write(`[U2-13] ${name}: other store byte-identical ${JSON.stringify(sends.other) === JSON.stringify(was)}\n`);
+  });
+});
+
 describe.each(Object.entries(NO_MFC_FIGURES))('%s, the pace on', (name, kind) => {
   it('every send exactly as on develop (MFC images and list pages, the other store)', async () => {
     const { sends, on } = await withPace(kind, ON, DURABLE, true);
