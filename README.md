@@ -1553,6 +1553,16 @@ See `.env.example` for complete configuration template.
   - Open pauses survive a restart and show on `/health/detailed` as `hostPauses`, never as a cooldown. Each answer is logged as one `[ANSWER]` line
   - `hostClock.hosts[].answers` on `/health/detailed` counts answers by status for every store, whatever this is set to; an image's answer is counted on a listed host only
   - Unset or `off` (default) → no host, and nothing changes
+- `SCRAPE_ADAPTIVE_PACE`: An adaptive gap for one host's figure pages, as `host=floorMs:ceilingMs@arm` (e.g. `myfigurecollection.net=5000:30000@1`)
+  - Only a queue figure page (path exactly `/item/<digits>`) uses it; every other request to the host keeps its fixed floor, and a gap next to one stays at that floor or more
+  - Starts at 6000 ms. x1.38 on a figure's first failure (5xx, timeout, network error, empty page, 429, an answer over 8 s); x0.68 after 20 clean pages in a row that the clock had held back, at most once every 5 minutes; kept between the floor and the ceiling. A 404, 410, a bounce home and our own parser or spine failing count for nothing
+  - A figure that failed is not sent again for 10 minutes (in memory). 3 different figures failing in the last 20 answers pause the host for 1 minute; again within 15 minutes, 5; again within 60 minutes, 30. After any pause or stop the gap is at least 6000 ms. 15 minutes with no request to the host also put it back to at least 6000 ms, and so does a restart
+  - At most 900 requests to the host in any 60 minutes, whoever sends them
+  - A bot check from any caller sets every request to the host to 7000 ms and saves it with the arm number. It holds while the arm stays the same: change `@1` to `@2` to re-arm. Removing the variable goes back to the fixed 6000 ms, which is faster: after a bot check keep it set
+  - The floor is raised to 3000 if lower; the ceiling is kept between 6000 and 600000 ms and at least the floor. A bad entry is ignored with one warning
+  - Stays off, with a warning, unless the host is also in `SCRAPE_HOST_CLOCK` and `SCRAPE_HOST_PAUSE`, list pages and lookups wait for the clock (`CATALOG_STORE_TIMEOUT_MS`, `LOOKUP_STORE_TIMEOUT_MS` at their deployed values), and the queue store is durable
+  - `/health/detailed` shows `hostClock.hosts[].pace` for the host; `underFloor60m` there compares each gap with the floor that applied to that request
+  - Unset, `off` or invalid (default) → no host, and nothing changes
 - `CF_COOKIE_FILE`: Path to the stored-cookie file (hand-minted Cloudflare clearance / session cookies, keyed by host) — see **Stored Cloudflare cookies** below
   - Unset/blank (default): the jar is disabled and every lane behaves exactly as before
   - Example: `/var/run/fc/cf-cookies/cf-cookies.json` (a Secret mounted as a directory, so a refresh changes the file's mtime)
