@@ -101,9 +101,11 @@ it('the trial belongs to one sender: while it is out, a list page and a second f
     fetchSearch: async url => (await rig.transport(url)).body, fetchSearchDetail: url => rig.transport(url), challengeCooldown: rig.cooldown, hostClock: rig.clock,
   });
   const listing = catalog.catalog('shop', 1); // the trial
+  const putBack = jest.spyOn(rig.queue as any, 'addToQueue');
   rig.enqueue(item(2));
   await advance(10_000, 500);
   expect(rig.sends).toHaveLength(2);
+  expect(putBack.mock.calls.filter(call => call[1] === true)).toEqual([]); // it waits in its place, not dispatched and put back
   expect(await catalog.catalog('shop', 2)).toMatchObject({ status: 'cooldown' });
   await advance(40_000, 500);
   expect(await listing).toMatchObject({ status: 'ok' });

@@ -43,7 +43,7 @@ const PRODUCT_TEXT = 'Verify your browser. Quick security check. Confirm you’r
 
 /** Real answers that carry some of the same words or scripts, and are not checks. */
 export const NOT_CHECKS: readonly [name: string, page: string][] = [
-  ['a product .js whose description has the wording', JSON.stringify({ id: 1, title: 'Figure', description: `<title>Verify your browser</title>${PRODUCT_TEXT} id="challenge-data" id="challenge-worker"` })],
+  ['a product .js whose description has the wording', JSON.stringify({ id: 1, title: 'Figure', description: `<title>Verify your browser</title>${PRODUCT_TEXT}<i id='challenge-data'></i><i id='challenge-worker'></i>` })],
   ['a products.json page with the wording', JSON.stringify({ products: [{ id: 1, title: 'Verify your browser', body_html: PRODUCT_TEXT }] })],
   ['a product page with the wording in its text', `<html><head><title>Figure - Example Store</title><link href="https://cdn.shopify.com/s/x.css"></head><body><h1>Figure</h1><p>${PRODUCT_TEXT}</p></body></html>`],
   ['a product page that loads the library and a Turnstile form', '<html><head><script id="human-signals-library" src="/x.js"></script><title>Figure - Example Store</title></head><body><h1>Figure</h1><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>'],
