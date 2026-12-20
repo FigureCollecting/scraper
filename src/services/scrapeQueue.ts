@@ -57,6 +57,7 @@ import { buildProfileRegistry, ProfileRegistry } from '../driver/profileRegistry
 import { extractRecords, EmptyExtractionError } from './engineServices/extractRecords.js';
 import { buildExtractContext, FetchBodyRequestError } from './engineServices/extractContext.js';
 import { createPluginLogger } from './engineServices/pluginLogger.js';
+import { PACE, PACE_OFF, paceOutcomeOf, type AdaptivePace, type PaceOutcome } from './adaptivePace.js';
 import type { CaptureSink } from './captureSink.js';
 import { getImageCaptureHook } from './images/assembleImageCapture.js';
 import type { ImageCaptureHook } from './images/imageCaptureHook.js';
@@ -745,6 +746,12 @@ export class ScrapeQueue {
   // A host in SCRAPE_HOST_CLOCK's scope is paced on the SHARED per-host clock instead, the one the
   // image lane books for that host's own images (QB-U8). Null = the process clock (off by default).
   private hostClock: HostClock | null = null;
+  /** SCRAPE_ADAPTIVE_PACE (U2); null = PACE_OFF, every floor as before. */
+  private adaptivePace: AdaptivePace | null = null;
+  /** U2: a paced figure that failed is not sent again before this time (in memory only), by dedup key. */
+  private readonly paceRetryAt = new Map<string, number>();
+  /** U2: paced figures whose page was a success for the pace, counted once the item has succeeded. */
+  private readonly paceSuccesses = new WeakSet<QueueItem>();
   // POOL-SELECT dispatch per class (QB-U19, SCRAPE_POOL_SELECT). Null = the process instance.
   private poolDispatch: PoolDispatch | null = null;
 
@@ -1089,6 +1096,37 @@ export class ScrapeQueue {
    */
   setHostClock(clock: HostClock | null): void {
     this.hostClock = clock;
+  }
+
+  /** Bind SCRAPE_ADAPTIVE_PACE (the composition root, tests); null = off. */
+  setAdaptivePace(pace: AdaptivePace | null): void {
+    this.adaptivePace = pace;
+  }
+
+  private pace(): AdaptivePace {
+    return this.adaptivePace ?? PACE_OFF;
+  }
+
+  /** How long a paced figure that failed still waits before it may be sent again (0 = it may go). */
+  private paceRetryWait(item: QueueItem, now: number): number {
+    const at = this.paceRetryAt.get(item.mfcId);
+    if (at === undefined) return 0;
+    if (at > now) return at - now;
+    this.paceRetryAt.delete(item.mfcId);
+    return 0;
+  }
+
+  /** One paced figure answer: a failure or a neutral one counts now, a success once the item succeeds. */
+  private notePace(item: QueueItem, host: string, outcome: PaceOutcome): void {
+    if (outcome === 'success') this.paceSuccesses.add(item);
+    else this.pace().noteAnswer(host, item.mfcId, item.retryCount === 0, outcome);
+  }
+
+  /** The item ended: its held-back success counts as one (succeeded) or as neutral (our side failed). */
+  private settlePace(item: QueueItem, succeeded: boolean): void {
+    if (!this.paceSuccesses.delete(item)) return;
+    const host = this.hostOf(item.url) as string;
+    this.pace().noteAnswer(host, item.mfcId, item.retryCount === 0, succeeded ? 'success' : 'neutral');
   }
 
   /**
@@ -1639,6 +1677,7 @@ export class ScrapeQueue {
     this.parkedCount = 0;
     this.laneCounters.reset();
     this.pool().forgetAll();
+    this.paceRetryAt.clear();
 
     // Reset per-status counters
     this.statusQueued = { owned: 0, ordered: 0, wished: 0 };
@@ -2270,7 +2309,7 @@ export class ScrapeQueue {
       // transport synchronously, so the send-time gate and the send stamp here, the cooldown check
       // above and that call are one synchronous step. Should the gate be shut (another caller sent
       // on this clocked host since the dispatch decision), wait the rest and check everything again.
-      const wait = this.sendRecordOrWait(host);
+      const wait = this.sendRecordOrWait(host, item.url);
       if (wait === 0) {
         // After a stop, one send at a time until a clean page: this one claims the trial, or waits for it.
         if (host !== undefined && hostPause().covers(host) && !cooldown.claimTrial(host)) throw new HeldBeforeSend();
@@ -2284,9 +2323,13 @@ export class ScrapeQueue {
     // by whatever synchronous work ran between the stamp and the transport's entry.
     const answer = trackAnswer({ clock: this.hostClock ?? getHostClock(), url: item.url, caller: 'queue' });
     const sending = this.getCapturingFetch()(item.url, searchFetch, { cookies: item.cookies });
-    if (host !== undefined) answer.sent(this.recordRecordSend(host));
+    const waited = host !== undefined && this.recordRecordSend(host);
+    if (host !== undefined) answer.sent(waited);
+    // SCRAPE_ADAPTIVE_PACE (U2): what this figure's answer means for the gap, from the send instant.
+    const paced = host !== undefined && this.pace().isPacedFigure(item.url) ? { host, sentAt: Date.now() } : undefined;
     const page = await sending.catch((error: unknown) => {
       answer.failed(error);
+      if (paced) this.notePace(item, paced.host, paceOutcomeOf({ error }));
       throw error;
     });
     answer.answered(page.status);
@@ -2303,6 +2346,10 @@ export class ScrapeQueue {
     // body or a 5xx from a GATED host (stored cookies, a declared Cloudflare gate, or the residential
     // exit) is a refused gate, not a recovery — it marks the cookies stale and strikes toward the
     // host's cooldown (N in a row open it), and it never clears the cooldown or marks the host FRESH.
+    // U2 (F4): a paced figure's own 429 is counted by notePace below, under the first-failure rule, not again
+    // as a refusal of the host while observeGate pauses it.
+    const ownRefusal = paced !== undefined && page.status === 429;
+    if (ownRefusal) this.pace().queueRefusal(paced.host, true);
     const verdict =
       host === undefined
         ? undefined
@@ -2313,6 +2360,7 @@ export class ScrapeQueue {
               challenge: page.challenge, retryAfter: page.retryAfter, mitigated: page.mitigated,
             },
           );
+    if (ownRefusal) this.pace().queueRefusal(paced.host, false);
     if (host !== undefined && verdict === 'clean' && !cooldown.isOpen(host)) {
       cooldown.clear(host);
       markFreshIfStored(this.getCfCookieStoreRef(), item.url, host);
@@ -2341,6 +2389,11 @@ export class ScrapeQueue {
     // book it as http_403 and skip the cooldown that protects the egress IP.
     if (!page.challenge) {
       const statusFailure = evaluateRecordFetch(item.url, page, laneOf(searchFetch), ruleset.gonePage);
+      if (paced) {
+        this.notePace(item, paced.host, paceOutcomeOf({
+          status: page.status, body: page.html, redirectedHome: statusFailure?.redirectedHome === true, ms: Date.now() - paced.sentAt, waited,
+        }));
+      }
       if (statusFailure) {
         console.warn(`[FETCH] ${sanitizeForLog(statusFailure.message)}`);
         throw statusFailure;
@@ -2609,7 +2662,13 @@ export class ScrapeQueue {
    * asking to be paced gently is unaffected. Migrating a store to a fast declared rate is therefore a
    * DELIBERATE per-store change in its profile (scraper-rulesets), never a silent global acceleration.
    */
-  private hostBaseDelayMs(host: string): number {
+  private hostBaseDelayMs(host: string, url?: string): number {
+    // SCRAPE_ADAPTIVE_PACE (U2): a covered host's figure page takes the adaptive gap, and every send to it
+    // the latched 7000 ms after a bot check. Off, or any other host: the fixed floor below, unchanged.
+    return this.pace().floorMs(host, url, this.fixedBaseDelayMs(host));
+  }
+
+  private fixedBaseDelayMs(host: string): number {
     // A declared rate is honored ONLY when finite: `??` catches null/undefined, but a NON-finite
     // number (NaN/Infinity) slips through — `Math.max(NaN, floor) = NaN` makes the dispatch gate
     // `NaN > 0` false (fail-OPEN: zero pacing), and `Math.max(Infinity, floor) = Infinity` stalls the
@@ -2629,12 +2688,12 @@ export class ScrapeQueue {
    * is stamped at the transport hand-off, sendRecordOrWait); any other host keeps the private map
    * exactly as before.
    */
-  private acquireHostSlot(host: string, now: number): number {
+  private acquireHostSlot(host: string, now: number, url: string): number {
     const clock = this.hostClock ?? getHostClock();
-    if (clock.inScope(host)) return clock.tryAcquire(host, now, this.hostBaseDelayMs(host));
+    if (clock.inScope(host)) return clock.tryAcquire(host, now, this.hostBaseDelayMs(host, url));
     const lastDispatch = this.hostLastDispatch.get(host);
     if (lastDispatch !== undefined) {
-      const remaining = lastDispatch + this.hostBaseDelayMs(host) - now;
+      const remaining = lastDispatch + this.hostBaseDelayMs(host, url) - now;
       if (remaining > 0) return remaining;
     }
     this.hostLastDispatch.set(host, now);
@@ -2649,12 +2708,12 @@ export class ScrapeQueue {
    * since then can shut the gate. A host off the clock never waits here: its private floor paced the
    * dispatch, exactly as before.
    */
-  private sendRecordOrWait(host: string | undefined): number {
+  private sendRecordOrWait(host: string | undefined, url: string): number {
     if (host === undefined) return 0;
     const clock = this.hostClock ?? getHostClock();
     const sentAt = Date.now();
     if (clock.inScope(host)) {
-      const floorMs = this.hostBaseDelayMs(host);
+      const floorMs = this.hostBaseDelayMs(host, url);
       const wait = clock.msUntilSendable(host, sentAt, sentAt, floorMs);
       if (wait > 0) return wait;
       clock.settle(host, sentAt, floorMs);
@@ -2701,7 +2760,7 @@ export class ScrapeQueue {
     const pause = hostPause();
     const challengeCooldown = this.getChallengeCooldownStore();
 
-    for (const queue of queues) {
+    scan: for (const queue of queues) {
       for (let i = 0; i < queue.length; i++) {
         const item = queue[i];
 
@@ -2736,10 +2795,28 @@ export class ScrapeQueue {
             minHostWaitMs = Math.min(minHostWaitMs, challengeCooldown.remaining(host) || HELD_RECHECK_MS, HELD_RECHECK_MS);
             continue;
           }
-          const remaining = this.acquireHostSlot(host, now);
+          // N1: after a start the first paced figure waits one floor, as if a send had just left. The queue
+          // holds from this figure on (the items behind it go later, never earlier than they would have).
+          const bootWait = this.pace().bootWaitMs(item.url);
+          if (bootWait > 0) {
+            hostPacedCount++;
+            minHostWaitMs = Math.min(minHostWaitMs, bootWait);
+            break scan;
+          }
+          // U2: a paced figure that failed waits out its 10 minutes, alone: the scan goes on to the next one.
+          const retryWait = this.paceRetryWait(item, now);
+          if (retryWait > 0) {
+            hostPacedCount++;
+            minHostWaitMs = Math.min(minHostWaitMs, retryWait, HELD_RECHECK_MS);
+            continue;
+          }
+          const remaining = this.acquireHostSlot(host, now, item.url);
           if (remaining > 0) {
             hostPacedCount++;
-            if (remaining < minHostWaitMs) minHostWaitMs = remaining;
+            // A paced host's wait can be long (a 30 s gap, the cap): re-check at least every 5 s, so another
+            // store's item arriving meanwhile is not held behind this timer (U1's P4).
+            const wait = this.pace().covers(host) ? Math.min(remaining, HELD_RECHECK_MS) : remaining;
+            if (wait < minHostWaitMs) minHostWaitMs = wait;
             continue;
           }
         }
@@ -2830,10 +2907,12 @@ export class ScrapeQueue {
     const cls = head.priority;
     const parked = this.store.listParked(host, cls);
     // A dispatchable resident row of a higher tier would have been scanned (and been the head) first.
-    const resident = queue.filter((item) => this.hostOf(item.url) === host && !this.heldBySession(item));
+    // A paced figure still waiting after its failure (U2) is no candidate either.
+    const waiting = (mfcId: string) => (this.paceRetryAt.get(mfcId) ?? -Infinity) > now;
+    const resident = queue.filter((item) => this.hostOf(item.url) === host && !this.heldBySession(item) && !waiting(item.mfcId));
     const candidates: PoolCandidate[] = [
       ...resident.map((item) => poolCandidate(item.mfcId, item.url, item.queuedAt, item.classEnteredAt, item.retryCount)),
-      ...parked.map((row) => poolCandidate(row.mfcId, row.url, row.enqueuedAt, row.classEnteredAt ?? row.enqueuedAt, row.attempts)),
+      ...parked.filter((row) => !waiting(row.mfcId)).map((row) => poolCandidate(row.mfcId, row.url, row.enqueuedAt, row.classEnteredAt ?? row.enqueuedAt, row.attempts)),
     ];
     const index = pool.pick(host, `${host}|${cls}`, candidates, now);
     if (index < 0) return null;
@@ -2926,6 +3005,9 @@ export class ScrapeQueue {
       console.log(`[SCRAPE QUEUE] Rate limit recovery: delay now ${this.currentDelay}ms`);
     }
 
+    this.settlePace(item, true);
+    this.paceRetryAt.delete(item.mfcId);
+
     // Remove from pending
     this.pendingItems.delete(item.mfcId);
     // Done: the row goes away, so a restart never re-scrapes what already landed in the spine.
@@ -2943,6 +3025,10 @@ export class ScrapeQueue {
     const errorType = classifyError(error);
     item.errorType = errorType;
     item.lastError = error.message;
+    // U2: a clean page whose parsing or emit failed on our side is neutral; and a paced figure is not sent
+    // again for 10 minutes (forgotten below if it is given up).
+    this.settlePace(item, false);
+    if (this.pace().isPacedFigure(item.url)) this.paceRetryAt.set(item.mfcId, Date.now() + PACE.retryWaitMs);
     item.retryCount++;
 
     const durationMs = Date.now() - item.queuedAt;
@@ -2960,6 +3046,8 @@ export class ScrapeQueue {
     // its pause or stop only adds waiting on top.
     if (errorType === 'rate_limited') {
       this.handleRateLimit();
+      // U2 (R1): a paced figure refused (a 429, a bot check, a parser naming Cloudflare) starts the hold.
+      if (this.pace().isPacedFigure(item.url)) this.pace().noteRefusal(this.hostOf(item.url) as string);
 
       // Log rate limit event for rate-limit analysis
       const isCloudflare = error.message.toLowerCase().includes('cloudflare');
@@ -3041,6 +3129,7 @@ export class ScrapeQueue {
     } else {
       // Give up
       this.failedCount++;
+      this.paceRetryAt.delete(item.mfcId);
       this.pendingItems.delete(item.mfcId);
       // Terminal: the row goes away. The fetch_failure ledger (reportTerminalFailure, below) is what
       // records this permanently — the queue store is a working set, never a history.

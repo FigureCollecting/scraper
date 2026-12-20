@@ -186,6 +186,10 @@ function withinHour(times: readonly number[], now: number): number[] {
  * own decision never depends on it, and a throwing sink is swallowed — a failed write must not
  * re-open a cooling host to traffic.
  */
+/** What began on a host: a bot check (any {@link ChallengeCooldown.open}), a stop from gate failures, or a pause. */
+export type WindowKind = 'bot-check' | 'stop' | 'pause' | 'refusal';
+export type WindowListener = (host: string, kind: WindowKind) => void;
+
 export interface CooldownPersistence {
   saveCooldown(entry: CooldownEntry): void;
   removeCooldown(host: string): void;
@@ -263,6 +267,7 @@ export class ChallengeCooldown {
   /** Per-host last window + trailing-hour counters (memory-only; survives clear, unlike `entries`). */
   private readonly hostHistory = new Map<string, HostHistory>();
   private persistence: CooldownPersistence | null;
+  private windowListener: WindowListener | null = null;
   /** Per-host run of consecutive gate failures (memory-only: a restart starts every run at 0). */
   private readonly gateFailures = new Map<string, number>();
   private readonly gateFailureThreshold: number;
@@ -336,6 +341,28 @@ export class ChallengeCooldown {
    * challenge whose window would end before the live one is ignored (the live window is kept).
    */
   open(host: string, reason: string, lane?: string): CooldownEntry {
+    return this.openWindow(host, reason, lane, 'bot-check');
+  }
+
+  /**
+   * Tell `listener` (with `null`, nobody) each time a window of a host begins: a bot check (every {@link open},
+   * whoever called it, also one that keeps a longer live window), a stop from a run of gate failures
+   * ({@link recordGateFailure}), or a pause ({@link hold}); and each plain 429 ({@link pauseFor429}), as `refusal`,
+   * before its pause. A listener that throws is ignored.
+   */
+  setWindowListener(listener: WindowListener | null): void {
+    this.windowListener = listener;
+  }
+
+  private tell(host: string, kind: WindowKind): void {
+    try {
+      this.windowListener?.(host, kind);
+    } catch {
+      // The window holds whatever a listener does.
+    }
+  }
+
+  private openWindow(host: string, reason: string, lane: string | undefined, kind: 'bot-check' | 'stop'): CooldownEntry {
     const key = normalizeHost(host);
     const now = this.now();
     const prior = this.entries.get(key);
@@ -362,6 +389,7 @@ export class ChallengeCooldown {
         `[COOLDOWN] kept ${key} (${Math.round((prior.until - now) / 60_000)} min left, longer than the ` +
           `${Math.round(windowMs / 60_000)} min a ${lane ?? 'unnamed'} challenge opens) (${reason})`,
       );
+      this.tell(key, kind);
       return prior;
     }
     const entry: CooldownEntry = { host: key, until: now + windowMs, reason, openedAt: now };
@@ -376,6 +404,7 @@ export class ChallengeCooldown {
     if (hostPause().covers(key)) this.requireTrial(key);
     // eslint-disable-next-line no-console
     console.warn(`[COOLDOWN] opened ${key} for ${Math.round(windowMs / 60_000)} min (streak ${streak}, ${reason})`);
+    this.tell(key, kind);
     return entry;
   }
 
@@ -392,6 +421,7 @@ export class ChallengeCooldown {
     this.refusals.set(key, count);
     this.cleanRuns.delete(key);
     this.persist((p) => p.saveRefusals?.(key, count));
+    this.tell(key, 'refusal'); // a 429 from any caller, told before the pause it opens
     const step = Math.min(MAX_PAUSE_MS, FIRST_PAUSE_MS * 2 ** Math.min(count - 1, 10));
     this.hold(key, Math.max(askedMs, step), reason);
   }
@@ -499,6 +529,7 @@ export class ChallengeCooldown {
     this.persist((p) => p.savePause?.(entry));
     // eslint-disable-next-line no-console
     console.warn(`[COOLDOWN] paused ${key} for ${Math.round(ms / 1000)} s (${reason})`);
+    this.tell(key, 'pause');
   }
 
   /** What is left of `key`'s pause. A clock set back restarts it, so it never outlives its own length. */
@@ -589,7 +620,7 @@ export class ChallengeCooldown {
     const count = (this.gateFailures.get(key) ?? 0) + 1;
     this.gateFailures.set(key, count);
     if (count < this.gateFailureThreshold || this.isStopped(key)) return { count };
-    return { count, opened: this.open(key, `${count} consecutive gate failures (${reason})`) };
+    return { count, opened: this.openWindow(key, `${count} consecutive gate failures (${reason})`, undefined, 'stop') };
   }
 
   /** A clean fetch ends `host`'s run of gate failures. True if there was a run to end. */

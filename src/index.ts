@@ -14,6 +14,7 @@ import { getChallengeCooldown } from './services/challengeCooldown.js';
 import { getCfCookieStore } from './services/cookieJar.js';
 import { getHostClock, startHostClockSummary } from './services/hostClock.js';
 import { hostPause } from './services/hostPause.js';
+import { ADAPTIVE_PACE_ENV, LATCH_RELEASE_ENV, startAdaptivePace } from './services/adaptivePace.js';
 import { getMaxPagesGuard } from './services/maxPagesGuard.js';
 import { announcePoolDispatch, getPoolDispatch } from './services/poolDispatch.js';
 import { LOOKUP_MIN_FETCH_MS, resolveLookupStoreTimeoutMs } from './driver/assembleLookup.js';
@@ -109,7 +110,8 @@ async function startServer(): Promise<void> {
   // Without a writable directory createQueueStore logs one warning and returns the in-memory
   // fallback: the engine then runs exactly as it did before, minus the durability.
   const queue = getScrapeQueue();
-  queue.setQueueStore(createQueueStore());
+  const queueStore = createQueueStore();
+  queue.setQueueStore(queueStore);
   // POOL-SELECT DISPATCH (SCRAPE_POOL_SELECT, default off; QB-U19): a pooled host's next item is picked
   // from its whole class (resident and parked rows) instead of FIFO. Each refused knob value is a WARN,
   // and the boot line names the scope, the caps and this process's seed (picks replay from it). Logged
@@ -152,6 +154,25 @@ async function startServer(): Promise<void> {
     // SCRAPE_HOST_PAUSE (default off): the hosts a 429 or a bot check holds while their figures wait.
     for (const warning of hostPause().warnings) console.warn(warning);
     console.log(hostPause().describe());
+    // SCRAPE_ADAPTIVE_PACE (default off; U2): MFC's figure pages on an adaptive gap with a cap, a pause
+    // ladder and a saved bot-check latch. Bound before anything restored can be dispatched.
+    // Isolated: whatever happens here, the routes below still mount (startAdaptivePace itself fails closed).
+    try {
+      const pace = startAdaptivePace({
+        raw: process.env[ADAPTIVE_PACE_ENV],
+        clock: hostClock,
+        cooldown: getChallengeCooldown(),
+        store: queueStore,
+        pauseCovers: host => hostPause().covers(host),
+        budgets: [lookupBudget],
+        releaseToken: process.env[LATCH_RELEASE_ENV],
+      });
+      for (const warning of pace.warnings) console.warn(warning);
+      for (const line of pace.lines) console.log(line);
+      queue.setAdaptivePace(pace.pace);
+    } catch (error) {
+      console.error('[PACE] the adaptive pace did not start; every host keeps its fixed gap:', error instanceof Error ? error.message : String(error));
+    }
     // Mount the cross-store buy-decision search (GET /lookup) now that the registry is populated.
     // Each store fetches via the transport its `searchFetch` declares (http / impersonate / browser);
     // http + impersonate use the engine defaults, and the `browser` transport is backed here by the
