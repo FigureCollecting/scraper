@@ -16,6 +16,7 @@ import { getHostClock, startHostClockSummary } from './services/hostClock.js';
 import { hostPause } from './services/hostPause.js';
 import { ADAPTIVE_PACE_ENV, LATCH_RELEASE_ENV, startAdaptivePace } from './services/adaptivePace.js';
 import { getMaxPagesGuard } from './services/maxPagesGuard.js';
+import { getListKeep } from './services/listKeep.js';
 import { announcePoolDispatch, getPoolDispatch } from './services/poolDispatch.js';
 import { LOOKUP_MIN_FETCH_MS, resolveLookupStoreTimeoutMs } from './driver/assembleLookup.js';
 import { residentialEgressView } from './services/residentialEgress.js';
@@ -191,6 +192,11 @@ async function startServer(): Promise<void> {
     const pagesGuard = getMaxPagesGuard();
     for (const warning of pagesGuard.warnings()) console.warn(warning);
     console.log(pagesGuard.describe());
+    const listKeep = getListKeep();
+    if (listKeep) {
+      for (const warning of listKeep.warnings()) console.warn(warning);
+      console.log(listKeep.describe());
+    }
     app.use('/', createCatalogRoute(createEngineCatalog(registry, {
       browser: (url, opts) => lookupScraping.browserFetch(url, opts),
     })));
