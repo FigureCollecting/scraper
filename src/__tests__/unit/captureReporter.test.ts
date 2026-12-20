@@ -183,6 +183,20 @@ describe('CaptureReporter — structural guards (kept off the server error budge
   });
 });
 
+describe('CaptureReporter — tryReport says whether the spine took it', () => {
+  it('true when acknowledged; false when refused here, refused there, or switched off', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const failing = (code: Code): CaptureClient => ({ reportCapture: async () => { throw new ConnectError('no', code); } });
+    const tell = (client: CaptureClient, over: Partial<StoredCaptureReport> = {}) => new CaptureReporter({ client, warn: () => undefined }).tryReport(baseReport(over));
+    expect(await tell(fakeClient().client)).toBe(true);
+    expect(await tell(fakeClient().client, { site: '' })).toBe(false);
+    expect(await tell(failing(Code.InvalidArgument))).toBe(false);
+    expect(await tell(failing(Code.Unimplemented))).toBe(false);
+    expect(await tell(fakeClient().client)).toBe(false); // off for the process since the UNIMPLEMENTED
+    expect(captureReportView()).toMatchObject({ reported: 1, failed: 4 });
+  });
+});
+
 describe('CaptureReporter — best effort', () => {
   it('never throws when the spine refuses the batch', async () => {
     const client: CaptureClient = {

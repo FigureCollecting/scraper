@@ -186,22 +186,24 @@ export class CaptureReporter {
    * Report ONE stored object. Resolves either way: a refused, dropped, or undeliverable report is
    * counted (and logged at most once per host per hour), never thrown — the capture path is untouched.
    */
-  report(report: StoredCaptureReport): Promise<void> {
-    return this.deliver(report);
+  async report(report: StoredCaptureReport): Promise<void> {
+    await this.tryReport(report);
   }
 
-  private async deliver(report: StoredCaptureReport): Promise<void> {
+  /** {@link report}, answering whether the spine took it. */
+  async tryReport(report: StoredCaptureReport): Promise<boolean> {
     // The spine returned UNIMPLEMENTED earlier — reporting is off for this process. Count the drop so
     // the shortfall is visible, but say nothing more (the disable was already logged once).
     if (stats.disabled) {
       stats.failed++;
-      return;
+      return false;
     }
     const host = hostOf(report.url);
-    if (!this.structurallyValid(report, host)) return; // counts + logs the refusal itself
+    if (!this.structurallyValid(report, host)) return false; // counts + logs the refusal itself
     try {
       await this.send(toWire(report, this.now()), host);
       stats.reported++;
+      return true;
     } catch (error) {
       stats.failed++;
       // INVALID_ARGUMENT is logged loudly in shouldRetry; UNIMPLEMENTED logged once at the disable.
@@ -211,6 +213,7 @@ export class CaptureReporter {
         const text = error instanceof Error ? error.message : String(error);
         this.logOncePerHost(host, `[CAPTURE LEDGER] report dropped for ${sanitizeForLog(report.site)} (${sanitizeForLog(host)}): ${sanitizeForLog(text)}`);
       }
+      return false;
     }
   }
 

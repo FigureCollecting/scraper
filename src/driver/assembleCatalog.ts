@@ -34,6 +34,7 @@ import { observeGate, gateOutcomeOf, gateFailureReason } from '../services/gateS
 import type { ListingPage, RetrievalCapability, RotatingSeedList, SearchFetch, SeedList } from '@figurecollecting/scraper-plugin-contract';
 import type { FetchBodyOutcome } from '../services/engineServices/capturingFetch.js';
 import { declaredLastPage, getMaxPagesGuard, type MaxPagesGuard } from '../services/maxPagesGuard.js';
+import { getListKeep, type ListKeep } from '../services/listKeep.js';
 import { sendOnHostClock, type ClockedSendResult } from '../services/hostClockSend.js';
 import { getHostClock, type HostClockCaller } from '../services/hostClock.js';
 import { trackAnswer } from '../services/answerCount.js';
@@ -52,6 +53,8 @@ export type CatalogServices = LookupServices & {
    * guard, read from the env once; tests inject one.
    */
   maxPagesGuard?: MaxPagesGuard;
+  /** Keeps served list pages (SCRAPE_CATALOG_KEEP_LISTS). Optional — defaults to the process instance, absent when off. */
+  listKeep?: ListKeep;
 };
 
 /** A listed item as /catalog returns it: the contract's listing item plus the engine-derived `collectUrl`. */
@@ -318,6 +321,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
   const cd = services.challengeCooldown ?? getChallengeCooldown();
   const cfStore = services.cfCookieStore ?? getCfCookieStore();
   const pagesGuard = services.maxPagesGuard ?? getMaxPagesGuard();
+  const listKeep = services.listKeep ?? getListKeep();
 
   /**
    * THE HOST CLOCK (QB-U30b): every listing, seed and rotating fetch reserves the host's next slot on
@@ -668,6 +672,14 @@ export function assembleCatalog(services: CatalogServices): Catalog {
           return refused(`store answered ${upstream}`, listingReasonClass(upstream));
         }
         if (isNotTheJsonAskedFor(url, body)) return refused('listing body is not JSON', 'parse');
+        // `clean` = a 2xx the lane saw, with a body, that is no check. Nothing below depends on this call.
+        if (verdict === 'clean' && upstream !== undefined) {
+          listKeep?.offer({
+            siteId, page: pageNo, firstPage, url, status: upstream, body,
+            ...(typeof answer !== 'string' && answer.finalUrl !== undefined ? { finalUrl: answer.finalUrl } : {}),
+            ...(ruleset.version !== undefined ? { rulesetVersion: ruleset.version } : {}),
+          });
+        }
         // A clean page inside an OPEN window (opened while this fetch was in flight) is not FRESH either.
         if (verdict === 'clean' && !cd.isOpen(host)) markFreshIfStored(cfStore, url, host);
         // UNTRUSTED plugin output: a non-object page → no items; a non-array `items` → none; each
