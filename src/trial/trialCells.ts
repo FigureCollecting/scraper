@@ -86,8 +86,8 @@ export function launchFault(argv: readonly string[], host: string): string | und
   }
   // Puppeteer merges the feature list into its own.
   if (!argv.some(a => a.startsWith('--disable-features=') && a.includes('EnableTLS13EarlyData'))) return 'Chrome runs without a proved switch';
-  const unwanted = /^--(headless|user-agent|proxy|single-process|load-extension)|AutomationControlled/;
-  return argv.some(a => unwanted.test(a)) ? 'Chrome runs with a switch that is not allowed' : undefined;
+  const unwanted = /^--(headless|user-agent|proxy|single-process|load-extension)/;
+  return argv.some(a => unwanted.test(a) || a.includes('AutomationControlled')) ?'Chrome runs with a switch that is not allowed' : undefined;
 }
 
 function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {

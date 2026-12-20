@@ -1,7 +1,7 @@
 /**
  * trialSelftest — all three cells against a small server this process starts on 127.0.0.1, to prove inside the
  * deployed image what was proved on a workstation: one request per cell, the right client, the right launch
- * switches (prepareCell refuses others), no secret in the output. No store is contacted and no ledger is used.
+ * switches (prepareCell refuses others), no planted value in the output. No store is contacted and no ledger is used.
  *
  * Plain HTTP: the image holds no certificate its clients would trust for a local server. So this does not
  * prove TLS or HTTP/2, and it cannot see traffic that goes elsewhere; the Job's network rule covers that.
@@ -12,11 +12,12 @@ import { prepareCell, PLAIN_USER_AGENT, type PreparedCell } from './trialCells.j
 import type { TrialCell, TrialOutcome, TrialRequest } from './trialLedger.js';
 import { judge, reportLine } from './trialReport.js';
 
-const SECRET = 'selftest-secret-7f3a9c';
+/** A made-up value the local server puts into every answer, to prove that nothing of an answer is printed. */
+const PLANTED = 'selftest-planted-7f3a9c';
 const PATH = '/products/selftest-figure';
 const head = `<meta http-equiv="refresh" content="0;url=/refresh"><link rel="icon" href="/icon.ico"><link rel="stylesheet" href="/style.css"><script src="/script.js"></script><script>fetch('/called')</script>`;
-const PRODUCT = `<html><head>${head}<title>Figure ${SECRET}</title><script type="application/ld+json">{"@type":"Product","url":"${PATH}"}</script></head><body><img src="/image.png"></body></html>`;
-const CHECK = `<html><head>${head}<title>Verify your browser</title></head><body><h1>Quick security check</h1><script id="challenge-data" type="application/json">{"t":"${SECRET}"}</script><script id="challenge-worker" type="text/plain"></script></body></html>`;
+const PRODUCT = `<html><head>${head}<title>Figure ${PLANTED}</title><script type="application/ld+json">{"@type":"Product","url":"${PATH}"}</script></head><body><img src="/image.png"></body></html>`;
+const CHECK = `<html><head>${head}<title>Verify your browser</title></head><body><h1>Quick security check</h1><script id="challenge-data" type="application/json">{"t":"${PLANTED}"}</script><script id="challenge-worker" type="text/plain"></script></body></html>`;
 
 interface Scene { name: string; status: number; body: string; expect: TrialOutcome; location?: string; cut?: true }
 export const SCENES: readonly Scene[] = [
@@ -56,8 +57,8 @@ async function runScene(cell: TrialCell, scene: Scene, env: NodeJS.ProcessEnv, p
   const server = http.createServer((req, res) => {
     seen.push({ method: req.method, path: req.url, headers: req.headers, names: Object.keys(req.headers) });
     res.writeHead(scene.status, {
-      'content-type': 'text/html', 'set-cookie': `session=${SECRET}`, 'x-secret': SECRET, refresh: '0;url=/header-refresh', link: '</preload.css>; rel=preload; as=style',
-      'server-timing': `asn;desc="AS, 64500, ${SECRET}"`, ...(scene.location ? { location: scene.location } : {}),
+      'content-type': 'text/html', 'set-cookie': `session=${PLANTED}`, 'x-planted': PLANTED, refresh: '0;url=/header-refresh', link: '</preload.css>; rel=preload; as=style',
+      'server-timing': `asn;desc="AS, 64500, ${PLANTED}"`, ...(scene.location ? { location: scene.location } : {}),
       ...(scene.cut ? { 'content-length': Buffer.byteLength(scene.body) + 2000 } : {}),
     });
     if (scene.cut) res.write(scene.body, () => setTimeout(() => req.socket.destroy(), 100));
@@ -73,7 +74,7 @@ async function runScene(cell: TrialCell, scene: Scene, env: NodeJS.ProcessEnv, p
     const outcome = judge('solaris', url, answer);
     const want: TrialRequest = { store: 'solaris', round: 1, cell, attempt: 1, url };
     const line = reportLine(want, outcome, answer, false);
-    if (line.includes(SECRET) || line.includes('64500')) return 'the output holds a planted secret';
+    if (line.includes(PLANTED) || line.includes('64500')) return 'the output holds a planted value';
     if (!line.includes('"cookieNames":["session"]')) return 'the output does not name the cookie';
     print(line.replace('"event":"reader_trial"', `"event":"reader_trial_selftest","scene":"${scene.name}"`));
     if (outcome !== scene.expect) return `the outcome is ${outcome}, not ${scene.expect}`;

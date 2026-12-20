@@ -289,7 +289,7 @@ describe('what an answer means', () => {
 
 describe('the line', () => {
   const want: TrialRequest = { store: 'sentai', round: 1, cell: 'N', attempt: 1, url: SENTAI };
-  const SECRET = 'planted7secret42value';
+  const PLANTED = 'planted7made42up';
 
   it('names the network type, headers and cookies, and no value', () => {
     const line = JSON.parse(reportLine(want, 'other', answer({
@@ -303,15 +303,15 @@ describe('the line', () => {
     expect(line.facts).toMatch(/server=cloudflare .*cfRay=yes ctype=text\/html/);
   });
 
-  it('holds nothing of a secret planted in a body, a value, a name, a cookie or a fact', () => {
+  it('holds nothing of a value planted in a body, a value, a name, a cookie or a fact', () => {
     const line = reportLine(want, 'check', answer({
-      status: 403, body: CHECK_BUTTON + SECRET,
+      status: 403, body: CHECK_BUTTON + PLANTED,
       headers: [
-        ...['Server', 'Content-Type', 'cf-mitigated', 'retry-after', 'x-any', `x-${SECRET}`, `x-shopify-${SECRET}`].map((name): [string, string] => [name, SECRET]),
-        ['bad name', 'bad\nvalue'], ['Server-Timing', `asn;desc="${SECRET}", ${SECRET};desc="1"`], ['Set-Cookie', `a=${SECRET}`], ['Set-Cookie', `${SECRET}=1`], ['x-1234567', '1'],
+        ...['Server', 'Content-Type', 'cf-mitigated', 'retry-after', 'x-any', `x-${PLANTED}`, `x-shopify-${PLANTED}`].map((name): [string, string] => [name, PLANTED]),
+        ['bad name', 'bad\nvalue'], ['Server-Timing', `asn;desc="${PLANTED}", ${PLANTED};desc="1"`], ['Set-Cookie', `a=${PLANTED}`], ['Set-Cookie', `${PLANTED}=1`], ['x-1234567', '1'],
       ],
     }), true);
-    expect(line).not.toContain(SECRET);
+    expect(line).not.toContain(PLANTED);
     expect(line).not.toContain('1234567');
     expect(JSON.parse(line)).toMatchObject({ network: '-', metrics: ['(odd)=(odd)', 'asn=(odd)'], cookieNames: ['(odd)', 'a'] });
     expect(line).toContain('server=other');
@@ -504,7 +504,7 @@ describe('cells N and B on a local server', () => {
     expect(lines.at(-1)).toContain('cell A, product: Chrome runs without a proved switch');
   });
 
-  it('the self-test fails on a wrong outcome, a cookie that is not named, and a secret in the output', async () => {
+  it('the self-test fails on a wrong outcome, a cookie that is not named, and a planted value in the output', async () => {
     const faultsWith = async (change: (got: Answer) => Answer) => {
       const prepare = async (_cell: string, target: string) => { const c = await prepareCell('N', target, {}); return { ...c, send: async () => change(await c.send()) }; };
       expect(await runSelftest({}, line => lines.push(line), { prepare, lingerMs: 0 })).toBe(false);
@@ -512,8 +512,8 @@ describe('cells N and B on a local server', () => {
     };
     expect(await faultsWith(got => ({ ...got, body: '' }))).toContain('the outcome is other, not served');
     expect(await faultsWith(got => ({ ...got, headers: [] }))).toContain('does not name the cookie');
-    expect(await faultsWith(got => ({ ...got, http: got.body }))).toContain('planted secret');
-    expect(await faultsWith(got => ({ ...got, http: '64500' }))).toContain('planted secret');
+    expect(await faultsWith(got => ({ ...got, http: got.body }))).toContain('planted value');
+    expect(await faultsWith(got => ({ ...got, http: '64500' }))).toContain('planted value');
     expect(await faultsWith(got => ({ ...got, cut: false }))).toContain('cut body is not reported');
   });
 });
@@ -555,7 +555,12 @@ describe('cell A', () => {
     expect(launch).not.toHaveBeenCalled();
   });
 
-  it.each(['--headless=new', '--user-agent=x', '--proxy-server=socks5://x', '--disable-blink-features=AutomationControlled'])('%s on the real command line is a fault', extra => {
+  it('a switch that only mentions a refused one further in is no fault', () => {
+    expect(launchFault(argvOf(['--window-name=x--headless', '--class=a--user-agent']), HOST)).toBeUndefined();
+  });
+  it.each([
+    '--headless=new', '--user-agent=x', '--proxy-server=socks5://x', '--disable-blink-features=AutomationControlled', '--disable-blink-features=One,AutomationControlled,Two',
+  ])('%s on the real command line is a fault', extra => {
     expect(launchFault(argvOf([extra]), HOST)).toMatch(/not allowed/);
   });
   it.each(['--enable-automation', '--disable-quic', '--disable-features=EnableTLS13EarlyData', '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE solarisjapan.com'])('a command line without %s is a fault', gone => {
