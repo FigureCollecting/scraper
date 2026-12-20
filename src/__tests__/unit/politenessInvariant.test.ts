@@ -32,7 +32,9 @@ describe('politeness invariant', () => {
     ['hostClock.ts', 'ccc69d58eaf9d965ea947d54548f5302f5a25ac30a663c95eca3119a3d65ac12'],
     ['hostClockSend.ts', 'b5c780851554aad2d88131ccf15b448ba43aa431e3f37e1b5d849ae90de13af0'],
     // The cooldown windows, their doubling ladder, the 6 h ceiling and BROWSER_LANE_MIN_WINDOW_MS.
-    ['challengeCooldown.ts', 'd3213ce07eda13a5f2286293570633023321c86d293850f9546e0a3d87bcd519'],
+    // U2 (SCRAPE_ADAPTIVE_PACE, off by default): the window listener (bot check, stop, pause, refusal) the pace
+    // reads. Politeness review: MFC-RATE2 U2 challenger rounds CHAL-U2-R1..R3 (verdict PASS), rulings RULING-U2-R1/R2.
+    ['challengeCooldown.ts', '06b83efdf53b696a568cfbed2c1dba7888b91cea528922cc67ec1bdb525aec1c'],
   ])('leaves %s byte-identical', (name, pinned) => {
     expect(sha(file(name))).toBe(pinned);
   });

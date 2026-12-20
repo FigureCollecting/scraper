@@ -893,7 +893,9 @@ describe('R2 (L1): the latch has no arm; only an exact operator token releases i
     cooldown.open(MFC, 'challenge page', 'impersonate');
     const [first] = storedAt(dir);
     expect(first).toBe(String(T0));
-    for (const token of ['', `${MFC}`, `${MFC}@`, `${MFC}@${first}0`, `${MFC}@${Number(first) + 1}`, `other.test@${first}`, ` ${MFC}@${first.slice(0, -1)}`]) {
+    for (const token of ['', `${MFC}`, `${MFC}@`, `${MFC}@${first}0`, `${MFC}@${Number(first) + 1}`, `other.test@${first}`, ` ${MFC}@${first.slice(0, -1)}`,
+      // Whitespace inside or around the time is not trimmed away (Z02).
+      `${MFC}@${first} `, `${MFC}@ ${first}`, `${MFC}@${first}\n`, `${MFC}@${first.slice(0, 4)} ${first.slice(4)}`]) {
       const s = start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), token);
       expect([token, s.pace.view(MFC, 0, 0)?.latched]).toEqual([token, true]);
     }
