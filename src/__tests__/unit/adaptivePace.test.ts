@@ -792,6 +792,25 @@ describe('R1 rulings: the hold, the boot hold, fail closed, S1, S2, S4, X02', ()
     expect(live.pace.gapMs(MFC)).toBe(6000);
   });
 
+  it('guards: an uncovered host is ignored; the off-pace recorder saves only bot checks of listed hosts and survives a failing store', () => {
+    process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
+    const pace = new AdaptivePace([{ host: MFC, floorMs: 3000, ceilingMs: 30000, arm: 1 }], { now: () => 0 });
+    pace.noteSend('other.test');
+    pace.noteRefusal('other.test');
+    expect(pace.view(MFC, 0, 0)?.heldMs).toBe(0);
+    const clock = new HostClock(parseHostClockScope(MFC), MFC);
+    clock.setFloorSource(() => 6000);
+    const saved: unknown[] = [];
+    const cooldown = new ChallengeCooldown();
+    startAdaptivePace({ raw: undefined, clock, cooldown, store: { durable: true, latches: () => [], saveLatch: (...a: unknown[]) => { saved.push(a); } }, pauseCovers: h => h === MFC });
+    cooldown.pauseFor429(MFC, 60_000, 'pause: HTTP 429'); // a pause, not a bot check
+    cooldown.open('other.test', 'challenge page', 'http'); // a host not listed
+    expect(saved).toEqual([]);
+    const failing = new ChallengeCooldown();
+    startAdaptivePace({ raw: `${MFC}=3000:30000@4`, clock: new HostClock(parseHostClockScope('x.test'), 'x.test'), cooldown: failing, store: { durable: true, saveLatch: () => { throw new Error('disk'); } }, pauseCovers: () => true });
+    expect(() => failing.open(MFC, 'challenge page', 'http')).not.toThrow();
+  });
+
   it('X02: a pooled pick never takes a figure still in its 10-minute wait', async () => {
     let k = 0;
     live = paceRig({ answer: url => (url.endsWith('/item/1') && k++ === 0 ? timeout() : CLEAN) });

@@ -156,17 +156,22 @@ async function startServer(): Promise<void> {
     console.log(hostPause().describe());
     // SCRAPE_ADAPTIVE_PACE (default off; U2): MFC's figure pages on an adaptive gap with a cap, a pause
     // ladder and a saved bot-check latch. Bound before anything restored can be dispatched.
-    const pace = startAdaptivePace({
-      raw: process.env[ADAPTIVE_PACE_ENV],
-      clock: hostClock,
-      cooldown: getChallengeCooldown(),
-      store: queueStore,
-      pauseCovers: host => hostPause().covers(host),
-      budgets: [lookupBudget],
-    });
-    for (const warning of pace.warnings) console.warn(warning);
-    for (const line of pace.lines) console.log(line);
-    queue.setAdaptivePace(pace.pace);
+    // Isolated: whatever happens here, the routes below still mount (startAdaptivePace itself fails closed).
+    try {
+      const pace = startAdaptivePace({
+        raw: process.env[ADAPTIVE_PACE_ENV],
+        clock: hostClock,
+        cooldown: getChallengeCooldown(),
+        store: queueStore,
+        pauseCovers: host => hostPause().covers(host),
+        budgets: [lookupBudget],
+      });
+      for (const warning of pace.warnings) console.warn(warning);
+      for (const line of pace.lines) console.log(line);
+      queue.setAdaptivePace(pace.pace);
+    } catch (error) {
+      console.error('[PACE] the adaptive pace did not start; every host keeps its fixed gap:', error instanceof Error ? error.message : String(error));
+    }
     // Mount the cross-store buy-decision search (GET /lookup) now that the registry is populated.
     // Each store fetches via the transport its `searchFetch` declares (http / impersonate / browser);
     // http + impersonate use the engine defaults, and the `browser` transport is backed here by the
