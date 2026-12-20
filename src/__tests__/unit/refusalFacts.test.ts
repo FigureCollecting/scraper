@@ -191,7 +191,7 @@ describe('formatRefusal — stable, greppable (acceptance 2)', () => {
   it('a value with spaces or separators stays one greppable token', () => {
     const facts = refusalFactsOf({ html: '', retryAfter: 'Wed, 21 Oct 2026 07:28:00 GMT', refusal: refusalHeadersOf(bag({ server: 'my server (v=1)' })) });
     const line = formatRefusal(facts);
-    expect(line).toContain('retryAfter=Wed,_21_Oct_2026_07:28:00_GMT');
+    expect(line).toContain('retryAfter=date');
     expect(line).toContain('server=my_server__v_1_');
     expect(line.split(' ')).toHaveLength(9);
   });
@@ -301,14 +301,81 @@ describe('hostile input (acceptance 3)', () => {
     const facts = refusalFactsOf({ html: body, mitigated: 'M'.repeat(10_000), retryAfter: 'R'.repeat(10_000) });
     expect(facts.kind).toBe('html-other');
     expect(facts.len).toBe('>=1m');
-    expect(facts.cfMitigated).toHaveLength(64);
-    expect(facts.retryAfter).toHaveLength(64);
+    expect(facts.cfMitigated).toBe('other');
+    expect(facts.retryAfter).toBe('other');
     expect(formatRefusal(facts).length).toBeLessThan(600);
   });
 
   it('a non-object refusal and non-string signals are ignored', () => {
     expect(refusalFactsOf({ html: '', mitigated: 7, retryAfter: {}, refusal: 'x' })).toEqual(refusalFactsOf({ html: '' }));
     expect(refusalFactsOf({ html: '', refusal: { server: 5, cfRay: 'yes', contentType: [], vendorHeaders: 'x-shopify-a' } })).toEqual(refusalFactsOf({ html: '' }));
+  });
+});
+
+/**
+ * cf-mitigated and retry-after are host-controlled free text, and the existing invariant
+ * (hostPause.test.ts, "header text never reaches a log line") keeps such text out of every log line.
+ * So both are recorded as fixed words, never as the text the host sent.
+ */
+describe('cf-mitigated and retry-after: fixed words only, never header text', () => {
+  it.each([
+    ['challenge', 'challenge'],
+    [' Challenge ', 'challenge'],
+    ['block, challenge', 'challenge'],
+    ['block', 'other'],
+    ['EVIL [ANSWER] host=forged', 'other'],
+  ])('cf-mitigated %p → %s', (value, word) => {
+    expect(refusalFactsOf({ html: '', mitigated: value }).cfMitigated).toBe(word);
+  });
+
+  it.each([
+    ['30', '30'],
+    [' 120 ', '120'],
+    ['9999999999', 'other'],
+    ['Wed, 21 Oct 2026 07:28:00 GMT', 'date'],
+    ['EVIL [ANSWER] host=forged', 'other'],
+    ['-5', 'other'],
+  ])('retry-after %p → %s', (value, word) => {
+    expect(refusalFactsOf({ html: '', retryAfter: value }).retryAfter).toBe(word);
+  });
+
+  it('a forged value never reaches the formatted facts or the log line', () => {
+    const facts = refusalFactsOf({ html: '', mitigated: 'EVIL [ANSWER] host=forged', retryAfter: 'EVIL [ANSWER] host=forged' });
+    const out = formatRefusal(facts) + refusalLogLine({ url: 'https://s.test/x', transport: 'impersonate', status: 429, path: 'status' }, facts);
+    expect(out).not.toMatch(/EVIL|forged/);
+  });
+});
+
+/**
+ * Sentai's content-protection block page ("ACCESS RESTRICTED", with the reportDetection /
+ * renderBlockPage script names), seen as client-side JS on 2026-08-13. If a refusal BODY carries it,
+ * the store's own protection answered from the server. A synthetic fixture, not a real page.
+ */
+describe('access-restricted: the store\'s own content-protection page', () => {
+  const PAGE =
+    '<!DOCTYPE html><html><head><title>Store</title><link href="https://cdn.shopify.com/t.css"></head><body>' +
+    '<script>function reportDetection(){} function renderBlockPage(){}</script><h1>ACCESS RESTRICTED</h1></body></html>';
+
+  it('is its own kind, ahead of the Shopify and generic html kinds, and reads refusedBy=store even with Shopify headers', () => {
+    const facts = refusalFactsOf({ html: PAGE, refusal: { server: 'cloudflare', cfRay: true, vendorHeaders: ['x-shopify-stage'] } });
+    expect(facts.kind).toBe('access-restricted');
+    expect(facts.refusedBy).toBe('store');
+  });
+
+  it.each([
+    ['<html><body>ACCESS RESTRICTED</body></html>'],
+    ['<html><script>reportDetection()</script></html>'],
+    ['<html><script>renderBlockPage()</script></html>'],
+  ])('any one marker is enough: %p', (body) => {
+    expect(bodyKindOf(body)).toBe('access-restricted');
+  });
+
+  it('the marker text is case-sensitive ("access restricted" in prose is just html)', () => {
+    expect(bodyKindOf('<html><body>access restricted to members</body></html>')).toBe('html-other');
+  });
+
+  it('cf-mitigated still wins: Cloudflare marked the answer as its own', () => {
+    expect(refusalFactsOf({ html: PAGE, mitigated: 'challenge' }).refusedBy).toBe('cloudflare');
   });
 });
 

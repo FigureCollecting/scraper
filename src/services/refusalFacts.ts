@@ -6,8 +6,9 @@
  * This module reads the few facts that tell them apart and writes them in ONE form, shared by the
  * record gate's message, the challenge path's message and the structured log line.
  *
- * WHAT IT KEEPS (shape, ids, codes): the `server` header, `cf-mitigated`, `retry-after` (each cut to
- * 64 chars and made one token), whether `cf-ray` is present (never its value), the content-type's
+ * WHAT IT KEEPS (shape, ids, codes): the `server` header (cut to 64 chars and made one token),
+ * `cf-mitigated` and `retry-after` as fixed words only (never the host's text: the hostPause
+ * invariant), whether `cf-ray` is present (never its value), the content-type's
  * media type, the NAMES of any `x-shopify-*` / `x-sorting-hat-*` headers, the body's KIND from a fixed
  * list, and a length bucket. WHAT IT NEVER KEEPS: body text, cookies, tokens, header values beyond
  * those named, or a header dump.
@@ -31,7 +32,15 @@ export interface RefusalHeaders {
 }
 
 /** The body's kind, from a fixed list. */
-export type BodyKind = 'cloudflare-challenge' | 'cloudflare-block' | 'shopify-denied' | 'html-other' | 'json' | 'empty' | 'other';
+export type BodyKind =
+  | 'cloudflare-challenge'
+  | 'cloudflare-block'
+  | 'access-restricted'
+  | 'shopify-denied'
+  | 'html-other'
+  | 'json'
+  | 'empty'
+  | 'other';
 
 /** Who refused the fetch. */
 export type RefusedBy = 'cloudflare' | 'shopify' | 'store' | 'unknown';
@@ -69,6 +78,31 @@ const BODY_HEAD = 64 * 1024;
 const VENDOR_NAME = /^x-(?:shopify|sorting-hat)-[a-z0-9-]{1,40}$/;
 /** Marks a Shopify-rendered page (its CDN, the myshopify domain, the theme globals). */
 const SHOPIFY_MARKER = /shopify/i;
+/**
+ * A store's own content-protection block page: the banner text and the two script names of the
+ * client-side devtools blocker seen on a store on 2026-08-13. In a REFUSAL body it means that
+ * protection answered from the server. Case-sensitive: the banner is upper case, the names are code.
+ */
+const ACCESS_RESTRICTED_MARKERS: readonly string[] = ['ACCESS RESTRICTED', 'reportDetection', 'renderBlockPage'];
+
+/** Longest delta-seconds retry-after kept as a number (about 11 days). */
+const MAX_RETRY_AFTER_DIGITS = 6;
+
+/**
+ * `cf-mitigated` as a fixed word: `challenge` when it says so, `other` for any other value. Header
+ * text never reaches a log line (the hostPause invariant), so the host's own spelling is never kept.
+ */
+function mitigatedWord(value: string): string {
+  return value.split(',').some(part => part.trim().toLowerCase() === 'challenge') ? 'challenge' : 'other';
+}
+
+/** `retry-after` as a fixed shape: its seconds (digits only), `date` for an HTTP-date, `other` otherwise. */
+function retryAfterWord(value: string): string {
+  const trimmed = value.slice(0, MAX_VALUE_LENGTH).trim();
+  if (new RegExp(`^\\d{1,${MAX_RETRY_AFTER_DIGITS}}$`).test(trimmed)) return String(Number(trimmed));
+  if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(trimmed) && !Number.isNaN(Date.parse(trimmed))) return 'date';
+  return 'other';
+}
 
 /** A value cut short and made ONE greppable token: anything outside a safe set becomes `_`. */
 function token(value: string): string {
@@ -160,6 +194,7 @@ export function bodyKindOf(body: unknown): BodyKind {
   if (trimmed === '') return 'empty';
   if (isCloudflareChallenge(head)) return isCloudflareBlockPage(head) ? 'cloudflare-block' : 'cloudflare-challenge';
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
+  if (ACCESS_RESTRICTED_MARKERS.some(marker => head.includes(marker))) return 'access-restricted';
   if (trimmed.startsWith('<')) return SHOPIFY_MARKER.test(head) ? 'shopify-denied' : 'html-other';
   return 'other';
 }
@@ -188,6 +223,7 @@ export function lengthBucket(length: number): string {
 export function refusedByOf(facts: Omit<RefusalFacts, 'refusedBy'>): RefusedBy {
   if (facts.cfMitigated !== undefined) return 'cloudflare';
   if (facts.kind === 'cloudflare-challenge' || facts.kind === 'cloudflare-block') return 'cloudflare';
+  if (facts.kind === 'access-restricted') return 'store';
   if (facts.kind === 'shopify-denied' || facts.vendorHeaders.length > 0) return 'shopify';
   if (facts.server !== undefined && facts.server.toLowerCase().startsWith('cloudflare')) return 'cloudflare';
   if (facts.server !== undefined) return 'store';
@@ -226,8 +262,8 @@ export function refusalFactsOf(input: RefusalInput): RefusalFacts {
   const retryAfter = stringOrUndefined(input.retryAfter);
   const facts: Omit<RefusalFacts, 'refusedBy'> = {
     ...(headers.server !== undefined ? { server: headers.server } : {}),
-    ...(mitigated ? { cfMitigated: token(mitigated) } : {}),
-    ...(retryAfter ? { retryAfter: token(retryAfter) } : {}),
+    ...(mitigated ? { cfMitigated: mitigatedWord(mitigated) } : {}),
+    ...(retryAfter ? { retryAfter: retryAfterWord(retryAfter) } : {}),
     cfRay: headers.cfRay === true,
     ...(headers.contentType !== undefined ? { contentType: headers.contentType } : {}),
     vendorHeaders: headers.vendorHeaders ?? [],
