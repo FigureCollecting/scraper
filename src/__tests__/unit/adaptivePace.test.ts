@@ -691,17 +691,24 @@ describe('R1 rulings: the hold, the boot hold, fail closed, S1, S2, S4, X02', ()
   it('B1 HOLD: a 403 page (a bot check), and a parser error naming Cloudflare, each start the hold', async () => {
     live = paceRig();
     live.rig.registry.registerRuleset({ ...live.rig.registry.getRulesetForUrl(itemUrl(1))!, extractAsync: async (_h: string, url: string) => {
-      if (url.endsWith('/item/30')) throw new Error('[EXTRACT] Cloudflare markup, no record');
+      if (url.endsWith('/item/9999')) throw new Error('[EXTRACT] Cloudflare markup, no record');
       return { source: { site: 'mfc', itemId: new URL(url).pathname, url, extractedAt: '', rulesetVersion: '1' }, fields: { name: 'x' }, warnings: [] };
     } } as any);
-    for (let i = 1; i <= 29; i++) live.rig.enqueue(itemUrl(i));
-    await advance(3 * MIN, 2000);
+    for (let i = 1; i <= 400; i++) live.rig.enqueue(itemUrl(i));
+    await advance(12 * MIN, 2000);
+    expect(live.pace.gapMs(MFC)).toBe(3000);
     const t = new AdaptivePace([{ host: MFC, floorMs: 3000, ceilingMs: 30000, arm: 1 }], { now: () => 0 });
     t.noteWindow(MFC, 'bot-check');
     expect(t.view(MFC, 0, 0)?.heldMs).toBe(PACE.holdMs);
-    live.rig.enqueue(itemUrl(30));
+    live.rig.enqueue(itemUrl(9999), { priority: 'HOT' });
     await advance(MIN, 2000);
-    expect(live.pace.view(MFC, Date.now(), 0)?.heldMs).toBeGreaterThan(PACE.holdMs - 2 * MIN);
+    const refusedAt = live.rig.sendsTo(MFC).find(s => s.url.endsWith('/item/9999'))!.at;
+    await advance(5 * MIN, 2000);
+    const after = figureGaps(live.rig.sendsTo(MFC).filter(s => s.at > refusedAt + 1000));
+    report('parser Cloudflare at the floor: held ms, min figure gap after', [live.pace.view(MFC, Date.now(), 0)?.heldMs, Math.min(...after)]);
+    expect(live.pace.view(MFC, Date.now(), 0)?.heldMs).toBeGreaterThan(PACE.holdMs - 7 * MIN);
+    expect(after.length).toBeGreaterThan(30);
+    expect(Math.min(...after)).toBeGreaterThanOrEqual(6000);
   });
 
   it('B2 BOOT: the start counts as a refusal: 60 minutes at 6000, and no sliding 60 minutes over 900 across a restart', async () => {
