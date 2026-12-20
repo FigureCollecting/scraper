@@ -21,6 +21,7 @@
  */
 import type { GonePage } from '@figurecollecting/scraper-plugin-contract';
 import { sanitizeForLog } from '../utils/security.js';
+import { formatRefusal, isRefusalStatus, refusalFactsOf, type RefusalFacts, type RefusalHeaders } from './refusalFacts.js';
 
 /**
  * STORES WHERE A 404 IS AMBIGUOUS — a table, deliberately, not a special case buried in the gate.
@@ -68,8 +69,13 @@ export function isAmbiguousNotFoundHost(url: string): boolean {
 export interface RecordFetchMeta {
   status?: number;
   finalUrl?: string;
-  /** The body, read only to match a ruleset-declared gone page. */
+  /** The body, read only to match a ruleset-declared gone page and to name a refusal's KIND (never quoted). */
   html?: string;
+  /** The `retry-after` and `cf-mitigated` values the lane read (blockSignals). */
+  retryAfter?: string;
+  mitigated?: string;
+  /** The header facts that tell who refused (refusalFacts). */
+  refusal?: RefusalHeaders;
 }
 
 /**
@@ -94,6 +100,8 @@ export class RecordFetchStatusError extends Error {
   readonly declaredGone: boolean;
   /** The siteId of the ambiguous-404 store, when this is one — `undefined` otherwise. */
   readonly deniedOrGoneSite: string | undefined;
+  /** Who refused a denied or throttled fetch, and the facts that say so; `undefined` for any other verdict. */
+  readonly refusal: RefusalFacts | undefined;
 
   constructor(args: {
     url: string;
@@ -105,6 +113,8 @@ export class RecordFetchStatusError extends Error {
     deniedOrGoneSite?: string;
     /** The response matched the ruleset's declared gone page. */
     declaredGone?: boolean;
+    /** Who refused a denied or throttled fetch: appended to the message in the refusalFacts form. */
+    refusal?: RefusalFacts;
   }) {
     const redirectedHome = args.redirectedHome === true;
     const declaredGone = args.declaredGone === true;
@@ -116,7 +126,7 @@ export class RecordFetchStatusError extends Error {
         ? `answered HTTP ${args.status} with the ruleset's declared gone page: gone-or-denied`
         : deniedOrGone
         ? `answered ${args.deniedOrGoneSite} 404: denied-or-gone, session may need re-minting (an unentitled NSFW item and a missing item answer alike here)`
-        : `answered HTTP ${args.status}`;
+        : `answered HTTP ${args.status}${args.refusal !== undefined ? ` (${formatRefusal(args.refusal)})` : ''}`;
     super(`Record fetch for ${sanitizeForLog(args.url)} via ${args.transport} transport ${what}.`);
     this.name = 'RecordFetchStatusError';
     this.url = args.url;
@@ -127,6 +137,8 @@ export class RecordFetchStatusError extends Error {
     this.deniedOrGone = deniedOrGone;
     this.declaredGone = declaredGone;
     this.deniedOrGoneSite = args.deniedOrGoneSite;
+    // The gate alone decides which failures are refusals (evaluateRecordFetch); this only carries it.
+    this.refusal = args.refusal;
   }
 }
 
@@ -244,6 +256,9 @@ export function evaluateRecordFetch(
     // Only a 404 is ambiguous, and only at the stores in the table. A 410 there is an explicit
     // Gone, and a 403 is already the class an entitlement failure belongs in.
     const ambiguousSite = status === 404 && !declaredGone ? ambiguousNotFoundSite(url) : undefined;
+    // A denied or throttled fetch names WHO refused it (refusalFacts); a declared gone page already
+    // says what it is, and any other status is not a refusal.
+    const refusal = isRefusalStatus(status) && !declaredGone ? refusalFactsOf(meta) : undefined;
     return new RecordFetchStatusError({
       url,
       transport,
@@ -251,6 +266,7 @@ export function evaluateRecordFetch(
       ...(meta.finalUrl !== undefined ? { finalUrl: meta.finalUrl } : {}),
       ...(ambiguousSite !== undefined ? { deniedOrGoneSite: ambiguousSite } : {}),
       ...(declaredGone ? { declaredGone: true } : {}),
+      ...(refusal !== undefined ? { refusal } : {}),
     });
   }
   if (isRedirectHome(url, meta.finalUrl)) {

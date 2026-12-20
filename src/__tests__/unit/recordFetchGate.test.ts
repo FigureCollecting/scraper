@@ -7,6 +7,9 @@
  * the STORE said. These cases fix what the gate must say about each.
  */
 import { evaluateRecordFetch, isRedirectHome, RecordFetchStatusError } from '../../services/recordFetchGate';
+import { classifyFetchFailure } from '../../services/failureClassifier';
+import { ChallengePageError } from '../../services/engineServices/capturingFetch';
+import { refusalFactsOf } from '../../services/refusalFacts';
 
 const ITEM = 'https://store.example.test/product/12345';
 
@@ -308,5 +311,120 @@ describe('evaluateRecordFetch — a ruleset-declared gone page', () => {
     expect(mfc.deniedOrGone).toBe(true);
     expect(mfc.declaredGone).toBe(false);
     expect(mfc.message).toContain('mfc 404: denied-or-gone');
+  });
+});
+
+/**
+ * DENY-WHY: a denied or throttled fetch (401 / 403 / 429 / 503) names WHO refused it, in the failure
+ * row's message, in one stable greppable run. Every other verdict keeps its message as it was.
+ */
+describe('evaluateRecordFetch — refusal facts on a denied or throttled fetch', () => {
+  const SHOP = 'https://store.example.test/products/a.js';
+  const shopifyRefusal = { server: 'cloudflare', cfRay: true as const, contentType: 'text/html', vendorHeaders: ['x-shopify-stage', 'x-sorting-hat-shopid'] };
+
+  it('a Shopify 403 carries the facts in the stable form (acceptance 2)', () => {
+    const body = `<html><head><link href="https://cdn.shopify.com/x.css"></head><body>${'Access denied '.repeat(100)}</body></html>`;
+    const failure = evaluateRecordFetch(SHOP, { status: 403, html: body, refusal: shopifyRefusal }, 'impersonate')!;
+    expect(failure.message).toBe(
+      `Record fetch for ${SHOP} via impersonate transport answered HTTP 403 ` +
+        '(refusedBy=shopify server=cloudflare cfMitigated=- retryAfter=- cfRay=yes ctype=text/html vendor=x-shopify-stage,x-sorting-hat-shopid kind=shopify-denied len=1-4k).',
+    );
+    expect(failure.refusal?.refusedBy).toBe('shopify');
+  });
+
+  it('a 429 carries retry-after; a Cloudflare 403 carries cf-mitigated', () => {
+    const throttled = evaluateRecordFetch(SHOP, { status: 429, html: '', retryAfter: '30' }, 'http')!;
+    expect(throttled.message).toContain('answered HTTP 429 (refusedBy=unknown server=- cfMitigated=- retryAfter=30 ');
+    const challenged = evaluateRecordFetch(SHOP, { status: 403, html: '', mitigated: 'challenge', refusal: { server: 'cloudflare' } }, 'impersonate')!;
+    expect(challenged.message).toMatch(/answered HTTP 403 \(refusedBy=cloudflare server=cloudflare cfMitigated=challenge .* kind=empty len=0\)\.$/);
+  });
+
+  it.each([401, 503])('HTTP %s is a refusal too', (status) => {
+    expect(evaluateRecordFetch(SHOP, { status, html: '' }, 'http')!.message).toContain(`answered HTTP ${status} (refusedBy=unknown `);
+  });
+
+  it.each([404, 410, 500, 502, 400])('HTTP %s keeps its message as it was (not a refusal)', (status) => {
+    const failure = evaluateRecordFetch(ITEM, { status, html: '', refusal: shopifyRefusal }, 'http')!;
+    expect(failure.message).toBe(`Record fetch for ${ITEM} via http transport answered HTTP ${status}.`);
+    expect(failure.refusal).toBeUndefined();
+  });
+
+  it('a declared gone page on a 403 keeps its gone-page message (the template already says what it is)', () => {
+    const failure = evaluateRecordFetch(ITEM, { status: 403, html: '<title>Gone</title>' }, 'http', { statuses: [403], titleIncludes: 'Gone' })!;
+    expect(failure.message).toContain("declared gone page");
+    expect(failure.message).not.toContain('refusedBy');
+    expect(failure.refusal).toBeUndefined();
+  });
+
+  it('the same inputs give the same verdict fields as before: only the message and the refusal grow', () => {
+    // The errorType the queue's classifyError gives each status, passed as reportTerminalFailure passes it.
+    const errorTypeOf = { 401: 'gone_or_denied', 403: 'gone_or_denied', 429: 'rate_limited', 503: 'network' } as const;
+    for (const status of [401, 403, 429, 503] as const) {
+      const bare = new RecordFetchStatusError({ url: SHOP, transport: 'http', status });
+      const withFacts = evaluateRecordFetch(SHOP, { status, html: 'x', mitigated: 'challenge', refusal: shopifyRefusal }, 'http')!;
+      expect(withFacts.message).toContain('refusedBy=cloudflare');
+      expect([withFacts.status, withFacts.deniedOrGone, withFacts.declaredGone, withFacts.redirectedHome, withFacts.deniedOrGoneSite, withFacts.name]).toEqual([
+        bare.status, bare.deniedOrGone, bare.declaredGone, bare.redirectedHome, bare.deniedOrGoneSite, bare.name,
+      ]);
+      const outcome = (error: Error) => classifyFetchFailure({ error, errorType: errorTypeOf[status], httpStatus: status });
+      expect(outcome(withFacts)).toEqual(outcome(bare));
+    }
+  });
+
+  it('a hostile refusal object never replaces the typed error (S2)', () => {
+    const trap = () => { throw new Error('boom'); };
+    const refusal = new Proxy({}, { get: trap, ownKeys: trap, getOwnPropertyDescriptor: trap, has: trap });
+    const failure = evaluateRecordFetch(SHOP, { status: 403, html: '', refusal: refusal as never }, 'impersonate');
+    expect(failure).toBeInstanceOf(RecordFetchStatusError);
+    expect(failure!.status).toBe(403);
+    expect(failure!.message).toContain('answered HTTP 403 (refusedBy=unknown ');
+  });
+
+  it('the gate alone decides: a declared gone page carries no refusal even when the constructor is handed one (D06)', () => {
+    const facts = refusalFactsOf({ html: '' });
+    const direct = new RecordFetchStatusError({ url: SHOP, transport: 'http', status: 403, declaredGone: true, refusal: facts });
+    expect(direct.message).not.toContain('refusedBy');
+    const viaGate = evaluateRecordFetch(SHOP, { status: 403, html: '<title>Gone</title>', refusal: shopifyRefusal }, 'http', { statuses: [403], titleIncludes: 'Gone' })!;
+    expect(viaGate.declaredGone).toBe(true);
+    expect(viaGate.refusal).toBeUndefined();
+  });
+
+  it('the message-only ledger path reads the message WITHOUT the facts (S3): a status-less refusal classifies as before', () => {
+    const cases: Array<[number, Record<string, unknown>]> = [
+      [403, { mitigated: 'challenge', refusal: { server: 'cloudflare' } }],
+      [401, { mitigated: 'challenge', refusal: { server: 'cloudflare' } }],
+      [503, { html: '<title>Just a moment...</title>', refusal: { server: 'cloudflare' } }],
+      [429, { refusal: { server: 'cloudflare' }, retryAfter: '30' }],
+    ];
+    for (const [status, meta] of cases) {
+      const withFacts = evaluateRecordFetch(SHOP, { status, html: '', ...meta }, 'http')!;
+      expect(withFacts.message).toMatch(/cloudflare/);
+      const bare = new RecordFetchStatusError({ url: SHOP, transport: 'http', status });
+      expect(classifyFetchFailure({ error: withFacts })).toEqual(classifyFetchFailure({ error: bare }));
+      expect(classifyFetchFailure({ error: withFacts, errorType: 'rate_limited' })).toEqual(classifyFetchFailure({ error: bare, errorType: 'rate_limited' }));
+    }
+    expect(classifyFetchFailure({ error: evaluateRecordFetch(SHOP, { status: 403, html: '', mitigated: 'challenge' }, 'http')! }).reasonClass).toBe('http_403');
+  });
+
+  it('a planted secret in the body never reaches the message (acceptance 4)', () => {
+    const failure = evaluateRecordFetch(SHOP, { status: 403, html: '<html>session=sk_live_PLANTED_9f8e</html>', refusal: shopifyRefusal }, 'http')!;
+    expect(failure.message).not.toContain('PLANTED');
+  });
+});
+
+describe('ChallengePageError — carries the same refusal facts (DENY-WHY 6)', () => {
+  it('appends the facts after the transport, before any server warnings, and keeps the Cloudflare naming', () => {
+    const facts = refusalFactsOf({ html: '<title>Just a moment...</title>', mitigated: 'challenge', refusal: { server: 'cloudflare', cfRay: true } });
+    const err = new ChallengePageError('https://s.test/x', 'impersonate', ['w1'], facts);
+    expect(err.message).toBe(
+      'Cloudflare challenge page received for https://s.test/x via impersonate transport ' +
+        '(refusedBy=cloudflare server=cloudflare cfMitigated=challenge retryAfter=- cfRay=yes ctype=- vendor=- kind=cloudflare-challenge len=<1k). server warnings: w1',
+    );
+    expect(err.refusal).toEqual(facts);
+    expect(classifyFetchFailure({ error: err })).toEqual({ reasonClass: 'challenge' });
+  });
+
+  it('without facts its message is unchanged', () => {
+    expect(new ChallengePageError('https://s.test/x', 'http').message).toBe('Cloudflare challenge page received for https://s.test/x via http transport.');
   });
 });

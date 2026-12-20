@@ -46,6 +46,7 @@ import { createExtractionRegistry, ExtractionRegistryImpl } from '../../services
 import { resetSessionManager } from '../../services/sessionManager';
 import { sessionCanaryView, resetSessionCanary } from '../../services/sessionCanary';
 import type { FetchFailureReport } from '../../services/failureReporter';
+import { enrichmentLogger } from '../../utils/logger';
 
 const FIXTURE_HTML = '<html><body><h1 class="title">Kitagawa Marin</h1></body></html>';
 const GONE_HTML = '<html><head><title>Error Page | EXAMPLE STORE</title></head><body>gone</body></html>';
@@ -286,6 +287,87 @@ describe('ScrapeQueue × record-fetch status gate', () => {
     expect(reports).toHaveLength(1);
     expect(reports[0].reasonClass).toBe('challenge');   // NOT http_403
     expect(cd.isOpen(HOST)).toBe(true);                 // the host cooldown still opened
+  });
+
+  /**
+   * DENY-WHY: every refusal says WHO refused it, on the ledger row's message and on ONE [REFUSAL]
+   * log line, and carrying the facts changes nothing about retry, cooldown or routing.
+   */
+  describe('refusal facts (DENY-WHY)', () => {
+    const SECRET = 'sk_live_PLANTED_SECRET_9f8e';
+    function refusalLines(warn: jest.SpyInstance): string[] {
+      return warn.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[REFUSAL] '));
+    }
+
+    it('a Shopify 403 on the impersonate lane: the row message and one log line name shopify; still http_403, one fetch', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const { http } = await runItem(
+        {
+          body: `<html><head><link href="https://cdn.shopify.com/x.css"></head><body>denied ${SECRET}</body></html>`,
+          status: 403,
+          finalUrl: ITEM_URL,
+          refusal: { server: 'cloudflare', cfRay: true, contentType: 'text/html', vendorHeaders: ['x-sorting-hat-shopid'] },
+        },
+        { transport: 'impersonate' },
+      );
+
+      expect(http).toHaveBeenCalledTimes(1);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toMatchObject({ reasonClass: 'http_403', httpStatus: 403, transport: 'impersonate' });
+      expect(reports[0].message).toContain(
+        'answered HTTP 403 (refusedBy=shopify server=cloudflare cfMitigated=- retryAfter=- cfRay=yes ctype=text/html vendor=x-sorting-hat-shopid kind=shopify-denied len=<1k)',
+      );
+      const lines = refusalLines(warn);
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0].slice(10))).toMatchObject({ path: 'status', status: 403, transport: 'impersonate', refusedBy: 'shopify' });
+      expect(reports[0].message).not.toContain(SECRET);
+      expect(lines[0]).not.toContain(SECRET);
+    });
+
+    it('a detected challenge body with cf-mitigated: challenge: the ChallengePageError message and log line carry refusedBy=cloudflare (acceptance 6); same cooldown', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      const send = jest.fn().mockResolvedValue(EMPTY_STATS);
+      await runItem({ body: CHALLENGE_HTML, status: 403, finalUrl: ITEM_URL, mitigated: 'challenge', refusal: { server: 'cloudflare', cfRay: true } }, { send });
+
+      expect(reports).toHaveLength(1);
+      expect(reports[0].reasonClass).toBe('challenge');
+      expect(cd.isOpen(HOST)).toBe(true);
+      expect(reports[0].message).toContain('Cloudflare challenge page received for');
+      expect(reports[0].message).toContain('(refusedBy=cloudflare server=cloudflare cfMitigated=challenge retryAfter=- cfRay=yes ctype=- vendor=- kind=cloudflare-challenge len=<1k)');
+      const lines = refusalLines(warn);
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0].slice(10))).toMatchObject({ path: 'challenge', status: 403, transport: 'http', refusedBy: 'cloudflare', cfMitigated: 'challenge' });
+    });
+
+    it('a 429 behind a cloudflare server keeps the SAME rate-limit outcome: retried, http_429, and not counted as a Cloudflare block', async () => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const rateLimited = jest.spyOn(enrichmentLogger, 'rateLimited');
+      const { http } = await runItem({ body: '', status: 429, finalUrl: ITEM_URL, retryAfter: '30', refusal: { server: 'cloudflare', cfRay: true } });
+
+      expect(http.mock.calls.length).toBeGreaterThan(1);
+      expect(reports[0]).toMatchObject({ reasonClass: 'http_429', httpStatus: 429 });
+      expect(reports[0].message).toContain('answered HTTP 429 (refusedBy=behind-cloudflare server=cloudflare cfMitigated=- retryAfter=30 ');
+      expect(rateLimited).toHaveBeenCalled();
+      for (const call of rateLimited.mock.calls) expect(call[2]).toBe(false); // as before: the message named no Cloudflare
+    });
+
+    it('a 403 carrying the ruleset-declared gone page writes no [REFUSAL] line (D06)', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      await runItem(
+        { body: GONE_HTML, status: 403, finalUrl: ITEM_URL, refusal: { server: 'cloudflare' } },
+        { ruleset: { gonePage: { statuses: [403], titleIncludes: 'Error Page | EXAMPLE STORE' } } },
+      );
+      expect(reports[0].message).toContain("declared gone page");
+      expect(refusalLines(warn)).toHaveLength(0);
+    });
+
+    it('a 404 is not a refusal: no [REFUSAL] line, message unchanged', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      await runItem({ body: 'nf', status: 404, finalUrl: ITEM_URL, refusal: { server: 'cloudflare' } });
+      expect(refusalLines(warn)).toHaveLength(0);
+      expect(reports[0].message).not.toContain('refusedBy');
+    });
   });
 
   it('leaves a healthy 200 on a real path completely alone', async () => {

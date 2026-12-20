@@ -378,6 +378,18 @@ describe('createHttpFetchDetailed — status + final URL off the same request', 
     expect(detail.body).toBe('HOME');
   });
 
+  it('carries the refusal header facts of a 403 (DENY-WHY), names and media type only', async () => {
+    global.fetch = jest.fn(async () => ({
+      text: async () => '',
+      status: 403,
+      url: 'https://x.test/item/1',
+      headers: new Headers({ server: 'nginx', 'content-type': 'Application/JSON; charset=utf-8', 'x-shopify-stage': 'production' }),
+    })) as unknown as typeof fetch;
+
+    const detail = await createHttpFetchDetailed()('https://x.test/item/1');
+    expect(detail.refusal).toEqual({ server: 'nginx', contentType: 'application/json', vendorHeaders: ['x-shopify-stage'] });
+  });
+
   it('omits what a response did not carry rather than inventing it', async () => {
     global.fetch = jest.fn(async () => ({ text: async () => 'BODY' })) as unknown as typeof fetch;
 

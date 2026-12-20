@@ -98,6 +98,16 @@ export function isCloudflarePlainTextBlock(body: string): boolean {
 }
 
 /**
+ * Whether `html` is one of Cloudflare's BLOCK / rate-limit error pages (the block title, the
+ * error-details marker, or the plain-text `error code: 1xxx` body), as opposed to a challenge it
+ * offers to solve. Names the kind of refusal only; the challenge path still keys on the predicate below.
+ */
+export function isCloudflareBlockPage(html: string): boolean {
+  if (typeof html !== 'string' || html.length === 0) return false;
+  return BLOCK_TITLE.test(html) || html.includes(BLOCK_MARKER) || isCloudflarePlainTextBlock(html);
+}
+
+/**
  * Whether `html` is a Cloudflare interstitial — a managed-JS / IUAM challenge OR a block / rate-limit
  * error page — rather than real content. Conservative: true only when a challenge-specific token is
  * present, OR a challenge script global is present (never the challenge token in a URL), OR the

@@ -34,6 +34,7 @@ import { EmptyExtractionError } from './engineServices/extractRecords.js';
 import { ResidentialEgressUnavailableError } from './residentialEgress.js';
 import { ChallengeLaneUnavailableError } from './browserChallenge.js';
 import type { ErrorType } from './scrapeQueue.js';
+import { messageWithoutRefusal, type RefusalFacts } from './refusalFacts.js';
 
 /**
  * Match one of the engine's own error classes by its DECLARED name. Used only where a value import
@@ -91,7 +92,9 @@ export interface FetchClassification {
 /** The message text of whatever was thrown, `''` when there is nothing to read. */
 function messageOf(error: unknown): string {
   if (typeof error === 'string') return error;
-  if (error instanceof Error) return error.message;
+  // Read WITHOUT the refusal facts: a `refusedBy=cloudflare` / `server=cloudflare` fact must never
+  // move a refusal into the `challenge` class the text rules below would read off it.
+  if (error instanceof Error) return messageWithoutRefusal(error as Error & { refusal?: RefusalFacts });
   return '';
 }
 
