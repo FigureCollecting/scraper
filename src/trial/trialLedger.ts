@@ -29,8 +29,16 @@ export interface StartedRequest extends TrialRequest {
   /** Null until the result is recorded: the request then counts as used AND as a check. */
   endedAt: number | null;
   outcome: TrialOutcome | null;
-  /** Null when no answer came. */
+  /** Null when no answer came. An answer whose body was cut has one. */
   status: number | null;
+  /** 1 when the answer turned the reader away: the stores' check, a Cloudflare page, or a refusing status. */
+  refused: 0 | 1 | null;
+}
+
+export interface TrialResult {
+  outcome: TrialOutcome;
+  status: number | null;
+  refused: boolean;
 }
 
 const MINUTE = 60_000;
@@ -44,12 +52,16 @@ export const ROUND_GAP_MS = 24 * 60 * MINUTE;
 export const RUNNING_MS = 10 * MINUTE;
 export const ORDER: Readonly<Record<TrialRound, readonly TrialCell[]>> = { 1: ['A', 'N', 'B'], 2: ['B', 'A', 'N'] };
 
-const countsAsCheck = (r: StartedRequest): boolean => r.outcome === null || r.outcome === 'check';
+const countsAsRefusal = (r: StartedRequest): boolean => r.outcome === null || r.outcome === 'check' || r.refused === 1;
+const gotNoAnswer = (r: StartedRequest): boolean => r.outcome === 'other' && r.status === null;
 
-/** Two checks in a row end a round; round 2's B is left out (it is expected to be checked). */
-function endedByChecks(round: readonly StartedRequest[]): boolean {
-  const counted = round.filter(r => !(r.round === 2 && r.cell === 'B'));
-  return counted.some((r, i) => i > 0 && countsAsCheck(r) && countsAsCheck(counted[i - 1]));
+/**
+ * Two refusals in a row end a round. Round 2's B is left out (it is expected to be refused), and so is a run
+ * without any answer: it neither counts nor starts the count again.
+ */
+function endedByRefusals(round: readonly StartedRequest[]): boolean {
+  const counted = round.filter(r => !(r.round === 2 && r.cell === 'B') && !gotNoAnswer(r));
+  return counted.some((r, i) => i > 0 && countsAsRefusal(r) && countsAsRefusal(counted[i - 1]));
 }
 
 /** Why `want` may not start now, or undefined when it may. `rows` is the whole ledger, oldest first. */
@@ -67,16 +79,16 @@ export function refusalFor(rows: readonly StartedRequest[], want: TrialRequest, 
   if (want.round === 2 && round.length === 0) {
     const first = mine.filter(r => r.round === 1);
     const last = first.at(-1);
-    if (!last || (last.cell !== ORDER[1].at(-1) && !endedByChecks(first))) return 'round 1 is not finished';
+    if (!last || (last.cell !== ORDER[1].at(-1) && !endedByRefusals(first))) return 'round 1 is not finished';
     if (now - last.startedAt < ROUND_GAP_MS) return 'round 2 runs at least 24 hours after round 1';
   }
-  if (endedByChecks(round)) return 'two checks in a row ended this round';
+  if (endedByRefusals(round)) return 'two refusals in a row ended this round';
   if (round.some(r => r.url !== want.url)) return 'this round uses another product URL';
 
   const last = round.at(-1);
   if (want.attempt === 2) {
     if (!last || last.cell !== want.cell || last.attempt !== 1) return 'attempt 2 only repeats the last cell';
-    return last.outcome === 'other' && last.status === null ? undefined : 'attempt 2 is only for a run that got no answer';
+    return gotNoAnswer(last) ? undefined : 'attempt 2 is only for a run that got no answer';
   }
   if (round.some(r => r.cell === want.cell)) return 'this cell has already run in this round';
   const next = last ? order[order.indexOf(last.cell) + 1] : order[0];
@@ -98,6 +110,7 @@ const SCHEMA = `
     endedAt INTEGER,
     outcome TEXT CHECK (outcome IN ('served','check','other')),
     status INTEGER,
+    refused INTEGER CHECK (refused IN (0,1)),
     UNIQUE (store, round, cell, attempt)
   ) STRICT;
   PRAGMA user_version = 1;`;
@@ -129,7 +142,7 @@ export class TrialLedger {
       const version = db.prepare('PRAGMA user_version').get() as { user_version: number };
       const check = db.prepare('PRAGMA quick_check').get() as { quick_check: string };
       if (version.user_version !== 1 || check.quick_check !== 'ok') throw new Error('not a trial ledger');
-      db.prepare('SELECT id, store, round, cell, attempt, url, startedAt, endedAt, outcome, status FROM started').all();
+      db.prepare('SELECT id, store, round, cell, attempt, url, startedAt, endedAt, outcome, status, refused FROM started').all();
       return new TrialLedger(db);
     } catch {
       db?.close();
@@ -163,10 +176,10 @@ export class TrialLedger {
   }
 
   /** Record the result of a started request, once. */
-  finish(id: number, outcome: TrialOutcome, status: number | null, now: number): void {
+  finish(id: number, { outcome, status, refused }: TrialResult, now: number): void {
     const { changes } = this.db
-      .prepare('UPDATE started SET endedAt = ?, outcome = ?, status = ? WHERE id = ? AND endedAt IS NULL')
-      .run(now, outcome, status, id);
+      .prepare('UPDATE started SET endedAt = ?, outcome = ?, status = ?, refused = ? WHERE id = ? AND endedAt IS NULL')
+      .run(now, outcome, status, refused ? 1 : 0, id);
     if (Number(changes) !== 1) throw new Error('the result was not recorded');
   }
 

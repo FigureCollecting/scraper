@@ -10,16 +10,16 @@ const T0 = 1_800_000_000_000;
 const URL_A = 'https://solarisjapan.com/products/figure';
 const want = (round: 1 | 2, cell: 'A' | 'N' | 'B', more: Partial<TrialRequest> = {}): TrialRequest => ({ store: 'solaris', round, cell, attempt: 1, url: URL_A, ...more });
 
-/** `A+` served, `A!` check, `A-` other with an answer, `A0` no answer, `A?` never recorded; 40 minutes apart from `from`. */
+/** `A+` served, `A!` check, `Ax` another refusal, `A-` other with an answer, `A0` no answer, `A?` never recorded; 40 minutes apart from `from`. */
 function ledgerOf(round: 1 | 2, text: string, from = T0): StartedRequest[] {
-  const outcomes: Record<string, TrialOutcome | null> = { '+': 'served', '!': 'check', '-': 'other', '0': 'other', '?': null };
+  const outcomes: Record<string, TrialOutcome | null> = { '+': 'served', '!': 'check', x: 'other', '-': 'other', '0': 'other', '?': null };
   const seen: string[] = [];
   return text.split(' ').filter(Boolean).map((item, i) => {
     const [cell, mark] = item as unknown as ['A' | 'N' | 'B', string];
     const startedAt = from + i * 40 * MIN;
     const attempt = seen.includes(cell) ? 2 : 1;
     seen.push(cell);
-    return { ...want(round, cell), attempt, id: i, startedAt, endedAt: mark === '?' ? null : startedAt + 1000, outcome: outcomes[mark], status: '0?'.includes(mark) ? null : 200 };
+    return { ...want(round, cell), attempt, id: i, startedAt, endedAt: mark === '?' ? null : startedAt + 1000, outcome: outcomes[mark], status: '0?'.includes(mark) ? null : 200, refused: mark === '?' ? null : '!x'.includes(mark) ? 1 : 0 };
   });
 }
 const after = (rows: StartedRequest[], ms: number) => rows.at(-1)!.startedAt + ms;
@@ -27,7 +27,7 @@ const DAY = 24 * 60 * MIN;
 
 describe('which request may start', () => {
   it.each([
-    ['', 1, 'A'], ['A+', 1, 'N'], ['A! N+', 1, 'B'], ['A! N-', 1, 'B'], ['A0', 1, 'N'], ['A?', 1, 'N'],
+    ['', 1, 'A'], ['A+', 1, 'N'], ['A! N+', 1, 'B'], ['A! N-', 1, 'B'], ['A0', 1, 'N'], ['A?', 1, 'N'], ['Ax N+', 1, 'B'], ['A! N0', 1, 'B'], ['A0 A0 N!', 1, 'B'],
   ] as const)('after "%s", round %d cell %s may', (done, round, cell) => {
     const rows = ledgerOf(1, done);
     expect(refusalFor(rows, want(round, cell), rows.length ? after(rows, 31 * MIN) : T0)).toBeUndefined();
@@ -35,7 +35,8 @@ describe('which request may start', () => {
 
   it.each([
     ['', 'N', /next cell of round 1 is A/], ['A+', 'B', /next cell of round 1 is N/], ['A+', 'A', /already run/], ['A?', 'A', /already run/],
-    ['A+ N+ B+', 'B', /already run/], ['A! N!', 'B', /two checks/], ['A? N!', 'B', /two checks/], ['A! N?', 'B', /two checks/],
+    ['A+ N+ B+', 'B', /already run/], ['A! N!', 'B', /two refusals/], ['A? N!', 'B', /two refusals/], ['A! N?', 'B', /two refusals/],
+    ['Ax Nx', 'B', /two refusals/], ['A! Nx', 'B', /two refusals/], ['A! N0 N!', 'B', /two refusals/], ['A0 A! N0 Nx', 'B', /two refusals/],
   ] as const)('after "%s", round 1 cell %s is refused', (done, cell, why) => {
     const rows = ledgerOf(1, done);
     expect(refusalFor(rows, want(1, cell), rows.length ? after(rows, 31 * MIN) : T0)).toMatch(why);
@@ -76,7 +77,7 @@ describe('which request may start', () => {
   it('attempt 2 only repeats the last cell, and only when no answer came', () => {
     const second = (rows: StartedRequest[], cell: 'A' | 'N' = 'A') => refusalFor(rows, want(1, cell, { attempt: 2 }), rows.length ? after(rows, 31 * MIN) : T0);
     expect(second(ledgerOf(1, 'A0'))).toBeUndefined();
-    for (const done of ['A!', 'A?', 'A+', 'A-']) expect(second(ledgerOf(1, done))).toMatch(/got no answer/);
+    for (const done of ['A!', 'Ax', 'A?', 'A+', 'A-']) expect(second(ledgerOf(1, done))).toMatch(/got no answer/);
     for (const done of ['', 'A0 A0', 'A0 N+']) expect(second(ledgerOf(1, done))).toMatch(/last cell/);
   });
 
@@ -84,6 +85,8 @@ describe('which request may start', () => {
     const eight = [...ledgerOf(1, 'A0 A0 N0 N+ B+'), ...ledgerOf(2, 'B0 B+ A+', T0 + 2 * DAY)];
     expect(refusalFor(eight.slice(0, 7), want(2, 'A'), after(eight, 0))).toBeUndefined();
     expect(refusalFor(eight, want(2, 'N'), after(eight, 31 * MIN))).toMatch(/all 8/);
+    const unrecorded = eight.map((r, i) => (i === 7 ? { ...r, endedAt: null, outcome: null, status: null, refused: null } : r));
+    expect(refusalFor(unrecorded, want(2, 'N'), after(eight, 31 * MIN))).toMatch(/all 8/);
     const rows = ledgerOf(1, 'A+');
     expect(refusalFor(rows, want(1, 'N', { url: `${URL_A}-2` }), after(rows, 31 * MIN))).toMatch(/another product URL/);
     expect(refusalFor(rows, want(1, 'N'), T0)).toMatch(/future/);
@@ -121,6 +124,30 @@ describe('the file', () => {
     expect(() => TrialLedger.open(path)).toThrow(/cannot be read/);
   });
 
+  it('a ledger with a damaged part is refused, also when its rows still read', () => {
+    createLedger(path);
+    const ledger = TrialLedger.open(path);
+    ledger.start(want(1, 'A'), T0);
+    ledger.close();
+    const db = new DatabaseSync(path);
+    const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE type = 'index'").get() as { rootpage: number };
+    const { page_size } = db.prepare('PRAGMA page_size').get() as { page_size: number };
+    db.close();
+    const bytes = readFileSync(path);
+    bytes.fill(0, (rootpage - 1) * page_size, rootpage * page_size);
+    writeFileSync(path, bytes);
+    const raw = new DatabaseSync(path);
+    expect(raw.prepare('SELECT * FROM started ORDER BY id').all()).toHaveLength(1);
+    raw.close();
+    expect(() => TrialLedger.open(path)).toThrow(/cannot be read/);
+  });
+
+  it('every write is forced to the disk', () => {
+    createLedger(path);
+    const { db } = TrialLedger.open(path) as unknown as { db: DatabaseSync };
+    expect(db.prepare('PRAGMA synchronous').get()).toEqual({ synchronous: 3 });
+  });
+
   it('a slot is on disk when start returns: a process that dies leaves it used, and a retry is refused', () => {
     createLedger(path);
     const first = TrialLedger.open(path);
@@ -152,9 +179,9 @@ describe('the file', () => {
     createLedger(path);
     const ledger = TrialLedger.open(path);
     const id = ledger.start(want(1, 'A'), T0);
-    ledger.finish(id, 'served', 200, T0 + 5);
-    expect(ledger.rows()).toMatchObject([{ outcome: 'served', status: 200, endedAt: T0 + 5 }]);
-    expect(() => ledger.finish(id, 'check', 403, T0 + 6)).toThrow(/not recorded/);
+    ledger.finish(id, { outcome: 'other', status: 403, refused: true }, T0 + 5);
+    expect(ledger.rows()).toMatchObject([{ outcome: 'other', status: 403, refused: 1, endedAt: T0 + 5 }]);
+    expect(() => ledger.finish(id, { outcome: 'served', status: 200, refused: false }, T0 + 6)).toThrow(/not recorded/);
     ledger.close();
   });
 });

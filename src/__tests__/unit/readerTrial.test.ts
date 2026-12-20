@@ -9,10 +9,11 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CookieJar } from 'tough-cookie';
 import { readCommand, runReaderTrial, type TrialDeps } from '../../trial/readerTrial';
 import { CELL_A_SWITCHES, cellALaunch, launchFault, PLAIN_USER_AGENT, prepareCell, type Answer } from '../../trial/trialCells';
 import { TrialLedger, type TrialRequest } from '../../trial/trialLedger';
-import { holdsProduct, judge, reportLine } from '../../trial/trialReport';
+import { holdsProduct, isRefusal, judge, reportLine } from '../../trial/trialReport';
 import { requestFault, runSelftest } from '../../trial/trialSelftest';
 import { CHECKS, CHECK_BUTTON } from '../helpers/browserCheckPages';
 
@@ -70,7 +71,16 @@ describe('the command', () => {
     expect(lines[1]).not.toMatch(/no ledger at|exists already/);
   });
 
-  it.each(['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'RESIDENTIAL_PROXY_URL', 'NODE_USE_ENV_PROXY', 'NODE_OPTIONS'])('refuses an exit set by %s', async name => {
+  it('a cluster service that has proxy in its name is no exit', async () => {
+    await init();
+    const prepare = jest.fn(async () => ({ send: async () => answer(), close: async () => undefined }));
+    expect(await run(args(), { prepare, env: { EGRESS_PROXY_SERVICE_HOST: '10.0.0.1', EGRESS_PROXY_PORT: 'tcp://10.0.0.1:1055', NO_PROXY: 'x', HTTPS_PROXY: '' } })).toBe(0);
+  });
+
+  it.each([
+    'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'RESIDENTIAL_PROXY_URL', 'NODE_USE_ENV_PROXY', 'NODE_OPTIONS',
+    'SOCKS_SERVER', 'socks_server', 'Socks_Proxy', 'auto_proxy', 'AUTO_PROXY', 'ftp_proxy',
+  ])('refuses an exit set by %s', async name => {
     await init();
     const prepare = jest.fn();
     expect(await run(args(), { prepare, env: { [name]: '--use-env-proxy' } })).toBe(2);
@@ -122,12 +132,25 @@ describe('one command, one request', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('a client that fails after the slot is taken is an answer that never came', async () => {
+  it('a client that breaks after the slot is taken may have had an answer: nothing is recorded, so it counts as a check', async () => {
     await init();
     const close = async () => { throw new Error('close'); };
-    expect(await run(args(), { prepare: async () => ({ send: async () => { throw new Error('planted-secret'); }, close }) })).toBe(0);
-    expect(JSON.parse(lines[1])).toMatchObject({ outcome: 'other', status: null, failure: 'client' });
+    expect(await run(args(), { prepare: async () => ({ send: async () => { throw new Error('planted-secret'); }, close }) })).toBe(3);
+    expect(JSON.parse(lines[1])).toMatchObject({ outcome: 'other', status: null, failure: 'client', recorded: false });
     expect(lines[1]).not.toContain('planted-secret');
+    expect(TrialLedger.open(ledger).rows()).toMatchObject([{ outcome: null, endedAt: null }]);
+  });
+
+  it('an answer whose body was cut is an answer: its check counts and attempt 2 is refused', async () => {
+    await init();
+    const send = jest.fn(async () => answer({ status: 403, body: CHECK_BUTTON, cut: true, failure: 'connection' }));
+    const prepare = async () => ({ send, close: async () => undefined });
+    expect(await run(args(), { prepare })).toBe(0);
+    expect(JSON.parse(lines[1])).toMatchObject({ outcome: 'check', status: 403, refused: true, cut: true, failure: 'connection' });
+    expect(TrialLedger.open(ledger).rows()).toMatchObject([{ outcome: 'check', status: 403, refused: 1 }]);
+    expect(await run(args({ attempt: '2' }), { prepare, now: () => 1_800_000_000_000 + 3_600_000 })).toBe(2);
+    expect(lines.at(-1)).toContain('got no answer');
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('a result that cannot be recorded still prints its line, exits 3 and leaves the slot used', async () => {
@@ -141,6 +164,12 @@ describe('one command, one request', () => {
   it('the self-test sets the exit code and needs no ledger', async () => {
     expect(await run(['--selftest'], { selftest: async () => true })).toBe(0);
     expect(await run(['--selftest'], { selftest: async () => false })).toBe(1);
+    const selftest = jest.fn(async () => true);
+    expect(await run(['--selftest', '--brand', 'Google Chrome'], { selftest })).toBe(0);
+    expect(selftest).toHaveBeenCalledWith({}, expect.any(Function), { brand: 'Google Chrome' });
+    expect(await run(['--selftest', '--brand', ''], { selftest })).toBe(2);
+    expect(await run([...args(), '--brand', 'Google Chrome'])).toBe(2);
+    expect(lines.at(-1)).toContain('--brand belongs to --selftest');
   });
 });
 
@@ -163,6 +192,39 @@ describe('what an answer means', () => {
   ] as const)('%s: another body is not the product (%s, %s)', (store, url, body) => {
     expect(holdsProduct(store, url, body)).toBe(false);
   });
+
+  const ld = (data: unknown) => `<html><head><script type="application/ld+json">${JSON.stringify(data)}</script></head></html>`;
+  const product = (handle: string, more: object = {}) => ({ '@type': 'Product', url: `https://solarisjapan.com/products/${handle}`, ...more });
+  const canonical = (href: string) => `<html><head><link rel="canonical" href="${href}"></head></html>`;
+  it.each([
+    ['a canonical address', canonical(SOLARIS)], ['a canonical address without its host', canonical('/products/some-figure')],
+    ['the type as a list', ld(product('some-figure', { '@type': ['Product'] }))], ['the type as an address', ld(product('some-figure', { '@type': 'https://schema.org/Product' }))],
+    ['an address with a variant', ld(product('some-figure', { url: `${SOLARIS}?variant=1` }))], ['a graph', ld({ '@graph': [{ '@type': 'BreadcrumbList' }, product('some-figure')] })],
+    ['a line break inside the data', ld(product('some-figure', { name: 'X' })).replace('X', 'a\nb')],
+    ['one broken block beside a good one', `<script type="application/ld+json">{oops</script>${ld(product('some-figure'))}`],
+  ])('solaris: the product by %s', (_what, body) => {
+    expect(holdsProduct('solaris', SOLARIS, body)).toBe(true);
+  });
+  it.each([
+    ['another product related to ours', ld(product('other', { isRelatedTo: product('some-figure') }))], ['another product that names ours', ld(product('other', { description: SOLARIS }))],
+    ['a list that holds ours', ld({ '@type': 'ItemList', itemListElement: [{ item: product('some-figure') }] })], ['several products, ours among them', ld([product('some-figure'), product('other')])],
+    ['a breadcrumb to ours and another product', ld({ '@type': 'BreadcrumbList', url: SOLARIS }) + ld(product('other'))], ['another shop with the same path', ld(product('', { url: 'https://other.example/products/some-figure' }))],
+    ['product data without an address', ld({ '@type': 'Product', name: 'x' })], ['another canonical address', canonical(`${SOLARIS}-2`)], ['an address that is none', ld(product('', { url: 'http://[' }))], ['data that is no object', ld(null)],
+  ])('solaris: %s is not the product', (_what, body) => {
+    expect(holdsProduct('solaris', SOLARIS, body)).toBe(false);
+  });
+
+  it.each([
+    ['the check', 403, CHECK_BUTTON, true], ['the check with 200', 200, CHECK_BUTTON, true], ['a plain 401', 401, '', true], ['a plain 403', 403, 'Forbidden', true], ['a plain 429', 429, '', true], ['a plain 503', 503, '', true],
+    ['a Cloudflare challenge with 200', 200, '<title>Just a moment...</title>', true], ['a Cloudflare block', 200, '<title>Attention Required! | Cloudflare</title>', true],
+    ['the product', 200, PRODUCT_JS, false], ['a 404', 404, '', false], ['a 500', 500, '', false], ['a redirect', 302, '', false],
+  ])('%s (%d) counts as a refusal or not', (_what, status, body, refused) => {
+    expect(isRefusal(judge('sentai', SENTAI, answer({ status, body })), answer({ status, body }))).toBe(refused);
+  });
+  it("Cloudflare's own mark in the headers is a refusal, and no answer is none", () => {
+    expect(isRefusal('other', answer({ body: '', headers: [['CF-Mitigated', 'challenge']] }))).toBe(true);
+    expect(isRefusal('other', { headers: [], body: '', http: 'unknown', client: { seen: 'sent' }, failure: 'timeout' })).toBe(false);
+  });
 });
 
 describe('the line', () => {
@@ -175,7 +237,7 @@ describe('the line', () => {
       headers: [['Server', 'cloudflare'], ['CF-Ray', 'abc'], ['Set-Cookie', '_shopify_y=1; path=/'], ['Set-Cookie', 'cart=2'], ['Server-Timing', 'asn;desc="64500", conn_type;desc="Hosting", edge'], ['Content-Type', 'text/html; charset=utf-8']],
     }), true));
     expect(line).toMatchObject({
-      status: 302, redirect: true, http: '2', size: '1-4k', network: 'hosting', metrics: ['asn', 'conn_type', 'edge'], earlyHints: true,
+      status: 302, redirect: true, http: '2', size: '1-4k', network: 'hosting', metrics: ['asn=(odd)', 'conn_type=hosting', 'edge'], earlyHints: true, refused: false, cut: 'unknown',
       headerNames: ['cf-ray', 'content-type', 'server', 'server-timing', 'set-cookie'], cookieNames: ['_shopify_y', 'cart'],
     });
     expect(line.facts).toMatch(/server=cloudflare .*cfRay=yes ctype=text\/html/);
@@ -191,13 +253,41 @@ describe('the line', () => {
     }), true);
     expect(line).not.toContain(SECRET);
     expect(line).not.toContain('1234567');
-    expect(JSON.parse(line)).toMatchObject({ network: '-', metrics: ['(odd)', 'asn'], cookieNames: ['(odd)', 'a'] });
+    expect(JSON.parse(line)).toMatchObject({ network: '-', metrics: ['(odd)=(odd)', 'asn=(odd)'], cookieNames: ['(odd)', 'a'] });
     expect(line).toContain('server=other');
+  });
+
+  const timing = (value: string) => { const { network, metrics } = JSON.parse(reportLine(want, 'other', answer({ headers: [['server-timing', value]] }), true)); return [network, ...metrics]; };
+  it.each([
+    ['net;desc="AS, 64500, US"', ['-', 'net=(odd)']], ['net;desc="64500, EXAMPLE-HOST-AS, US"', ['-', 'net=(odd)']], ['ip;desc="a, 203.0.113.7, b"', ['-', 'ip=(odd)']],
+    ['net;desc="hosting, 64500"', ['-', 'net=(odd)']], ['net;desc="hosting" 64500', ['-', 'net=(odd)']], ['net;desc="AS, 64500, US', ['-', 'net=(odd)']], ['net;desc="a\\", 64500, b"', ['-', 'net=(odd)']], ['net;desc="a, 64500\\', ['-', 'net=(odd)']],
+    ["net;desc='a, 64500, b'", ['-', '(odd)', 'net=(odd)']], ['64500;desc="hosting"', ['hosting', '(odd)=hosting']], ['net;desc=hosting;dur=1, db;dur=2', ['hosting', 'db', 'net=hosting']],
+  ])('%s prints no number, owner or address', (value, shown) => {
+    expect(timing(value)).toEqual(shown);
+  });
+
+  it('a name that can be a value is masked', () => {
+    const line = JSON.parse(reportLine(want, 'other', answer({ headers: [['Set-Cookie', 'sekret; path=/'], ['Set-Cookie', '203.0.113.7=1'], ['Set-Cookie', 'a.b=1'], ['x-203.0.113.7', '1'], ['x-ok_Name', '1']] }), true));
+    expect(line).toMatchObject({ cookieNames: ['(odd)'], headerNames: ['(odd)', 'set-cookie', 'x-ok_name'] });
+  });
+
+  it.each([
+    [[['CF-Cache-Status', 'HIT'], ['Age', '3000'], ['X-Cache', 'MISS, hit']], { cf: 'hit', x: 'miss,hit', aged: true }],
+    [[['cf-cache-status', 'sekret'], ['age', '0'], ['x-cache', 'Hit from sekret']], { cf: '(odd)', x: '(odd)', aged: false }],
+    [[['age', 'sekret']], { cf: '-', x: '-', aged: 'unknown' }],
+    [[], { cf: '-', x: '-', aged: 'unknown' }],
+  ])('the cache state in known words: %j', (headers, cache) => {
+    expect(JSON.parse(reportLine(want, 'other', answer({ headers: headers as [string, string][] }), true)).cache).toEqual(cache);
+  });
+
+  it('names a Cloudflare page and says that it is a refusal', () => {
+    const body = '<html><head><title>Just a moment...</title></head></html>';
+    expect(JSON.parse(reportLine(want, 'other', answer({ status: 403, body }), true))).toMatchObject({ refused: true, facts: expect.stringContaining('kind=cloudflare-challenge') });
   });
 
   it('says when no answer came', () => {
     expect(JSON.parse(reportLine(want, 'other', { headers: [], body: '', http: 'unknown', client: { seen: 'profile' }, failure: 'timeout' }, true)))
-      .toMatchObject({ status: null, failure: 'timeout', redirect: false, earlyHints: 'unknown', size: '0' });
+      .toMatchObject({ status: null, failure: 'timeout', redirect: false, earlyHints: 'unknown', size: '0', cut: null, refused: false });
   });
 });
 
@@ -225,7 +315,17 @@ describe('cells N and B on a local server', () => {
     expect(await send('N')).toMatchObject({ status: 200, body: 'hello', http: '1.1', earlyHints: true, client: { agent: PLAIN_USER_AGENT, seen: 'sent' } });
     expect(PLAIN_USER_AGENT).toBe('product-availability-reader/1.0');
     expect(seen).toHaveLength(1);
-    expect(Object.keys(seen[0].headers).sort()).toEqual(['accept', 'connection', 'host', 'user-agent']);
+    expect(Object.keys(seen[0].headers).sort()).toEqual(['accept', 'accept-encoding', 'connection', 'host', 'user-agent']);
+    expect(seen[0].headers).toMatchObject({ 'accept-encoding': 'identity', connection: 'close' });
+  });
+
+  it('N does not judge a body in an encoding it did not ask for', async () => {
+    reply = (_req, res) => { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(CHECK_BUTTON); };
+    const got = await send('N');
+    expect(got).toMatchObject({ status: 200, failure: 'unreadable', body: '' });
+    expect(judge('solaris', SOLARIS, got)).toBe('other');
+    reply = (_req, res) => { res.writeHead(200, { 'content-encoding': 'identity' }); res.end(CHECK_BUTTON); };
+    expect(judge('solaris', SOLARIS, await send('N'))).toBe('check');
   });
 
   it('B sends what the reader in production sends', async () => {
@@ -235,6 +335,15 @@ describe('cells N and B on a local server', () => {
     expect(await send('B')).toMatchObject({ status: 200, body: 'hello', client: { agent: 'chrome151', seen: 'profile' } });
     expect(seen).toHaveLength(2);
     expect(seen[1].rawHeaders).toEqual(seen[0].rawHeaders);
+  });
+
+  it('B puts no stored cookie in its jar', async () => {
+    reply = (_req, res) => res.end('hello');
+    const setCookie = jest.spyOn(CookieJar.prototype, 'setCookie');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await send('B');
+    expect(setCookie).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it.each(['N', 'B'] as const)('%s follows no redirect and asks once', async cell => {
@@ -248,9 +357,14 @@ describe('cells N and B on a local server', () => {
     const none = await send(cell);
     expect(none).toMatchObject({ failure: 'connection', body: '' });
     expect(none.status).toBeUndefined();
-    reply = (req, res) => { res.writeHead(200, { 'content-length': '100' }); res.write('part', () => req.socket.destroy()); };
-    expect(await send(cell)).toMatchObject({ failure: 'connection' });
+    reply = (req, res) => { res.writeHead(403, { 'content-length': '9000', 'x-a': '1' }); res.write(CHECK_BUTTON, () => setTimeout(() => req.socket.destroy(), 50)); };
+    const part = await send(cell);
+    expect(part).toMatchObject({ status: 403, failure: 'connection', cut: true, body: CHECK_BUTTON });
+    expect(part.headers.map(([name]) => name.toLowerCase())).toContain('x-a');
+    expect(judge('solaris', SOLARIS, part)).toBe('check');
     expect(seen).toHaveLength(2);
+    reply = (_req, res) => res.end('whole');
+    expect((await send(cell)).cut).toBe(false);
   });
 
   it('N stops reading an endless answer', async () => {
@@ -264,13 +378,36 @@ describe('cells N and B on a local server', () => {
     const real = global.setTimeout;
     jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => real(fn, ms === 60_000 ? 50 : ms)) as never);
     reply = () => undefined;
-    expect(await send('N')).toMatchObject({ failure: 'timeout' });
+    const none = await send('N');
+    expect(none).toMatchObject({ failure: 'timeout' });
+    expect(none.status).toBeUndefined();
+    reply = (_req, res) => { res.writeHead(403); res.write(CHECK_BUTTON); }; // and never an end
+    expect(await send('N')).toMatchObject({ status: 403, failure: 'timeout', cut: true, body: CHECK_BUTTON });
   });
 
+  const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/157.0.0.0 Safari/537.36';
+  /** Stands in for cell A: the plain client under Chrome's name. */
+  const standIn = async (cell: 'A' | 'N' | 'B', target: string) => {
+    if (cell !== 'A') return prepareCell(cell, target, {});
+    const request = http.request;
+    const client = await prepareCell('N', target, {});
+    return { ...client, send: async () => {
+      const spy = jest.spyOn(http, 'request').mockImplementation(((to: string, options: http.RequestOptions) =>
+        request(to, { ...options, headers: { 'User-Agent': LINUX, 'sec-ch-ua': '"Google Chrome";v="157", "Chromium";v="157"' } })) as never);
+      const got = await client.send().finally(() => spy.mockRestore());
+      return { ...got, client: { ...got.client, version: 'Chrome/157.0.8103.50' } };
+    } };
+  };
+
   it('the self-test passes with N and B, and fails when a client asks twice or leaks', async () => {
-    const standIn = (cell: 'A' | 'N' | 'B', target: string) => prepareCell(cell === 'A' ? 'B' : cell, target, {});
+    expect(await runSelftest({}, line => lines.push(line), { prepare: standIn, lingerMs: 0, brand: 'Google Chrome' })).toBe(true);
+    expect(lines).toHaveLength(13);
+    expect(JSON.parse(lines[12])).toMatchObject({ ok: true, brand: 'Google Chrome' });
+    expect(lines.filter(line => line.includes('"scene":"cut"')).map(line => JSON.parse(line))).toEqual(Array(3).fill(expect.objectContaining({ outcome: 'check', status: 403, cut: true })));
+    expect(await runSelftest({}, line => lines.push(line), { prepare: standIn, lingerMs: 0, brand: 'Other Browser' })).toBe(false);
+    expect(lines.at(-1)).toContain('does not name the brand');
     expect(await runSelftest({}, line => lines.push(line), { prepare: standIn, lingerMs: 0 })).toBe(true);
-    expect(lines).toHaveLength(10);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ brand: 'not checked' });
     const twice = async (cell: 'A' | 'N' | 'B', target: string) => { const c = await standIn(cell, target); return { ...c, send: async () => { await c.send(); return c.send(); } }; };
     expect(await runSelftest({}, line => lines.push(line), { prepare: twice, lingerMs: 0 })).toBe(false);
     expect(lines.at(-1)).toContain('counted 2 requests');
@@ -287,20 +424,22 @@ describe('cells N and B on a local server', () => {
     expect(await faultsWith(got => ({ ...got, body: '' }))).toContain('the outcome is other, not served');
     expect(await faultsWith(got => ({ ...got, headers: [] }))).toContain('does not name the cookie');
     expect(await faultsWith(got => ({ ...got, http: got.body }))).toContain('planted secret');
+    expect(await faultsWith(got => ({ ...got, http: '64500' }))).toContain('planted secret');
+    expect(await faultsWith(got => ({ ...got, cut: false }))).toContain('cut body is not reported');
   });
 });
 
 describe('the self-test reads the request', () => {
   const PATH = '/products/selftest-figure';
-  const chrome = 'Mozilla/5.0 Chrome/157.0.0.0 Safari/537.36';
-  const one = (agent: string, more: object = {}) => [{ method: 'GET', path: PATH, headers: { 'user-agent': agent }, names: ['host', 'user-agent', 'accept', 'connection'], ...more }];
+  const chrome = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/157.0.0.0 Safari/537.36';
+  const one = (agent: string, more: object = {}) => [{ method: 'GET', path: PATH, headers: { 'user-agent': agent }, names: ['host', 'user-agent', 'accept', 'accept-encoding', 'connection'], ...more }];
   it.each([
     ['A', one(chrome), undefined], ['N', one(PLAIN_USER_AGENT), undefined], ['B', one(chrome.replace('157', '151')), undefined],
-    ['A', [], /counted 0/], ['A', one(chrome.replace('Chrome', 'HeadlessChrome')), /headless/], ['A', one('node'), /another browser/], ['B', one(chrome), /another browser/],
+    ['A', [], /counted 0/], ['A', one(chrome.replace('Chrome', 'HeadlessChrome')), /headless/], ['A', one('node'), /another browser/], ['A', one(chrome.replace('157', '151')), /another browser/], ['A', one(chrome.replace('X11; Linux x86_64', 'Windows NT 10.0')), /another browser/], ['B', one(chrome), /another browser/],
     ['N', one(chrome), /other headers/], ['N', one(PLAIN_USER_AGENT, { names: ['host', 'user-agent', 'accept', 'connection', 'sec-fetch-mode'] }), /other headers/],
     ['A', one(chrome, { path: '/icon.ico' }), /plain GET/], ['A', one(chrome, { headers: { 'user-agent': chrome, cookie: 'a=1' } }), /plain GET/],
   ] as const)('cell %s, case %#', (cell, seen, fault) => {
-    const got = requestFault(cell, seen as never);
+    const got = requestFault(cell, seen as never, 'Chrome/157.0.8103.50');
     if (fault === undefined) expect(got).toBeUndefined(); else expect(got).toMatch(fault);
   });
 });
@@ -334,12 +473,19 @@ describe('cell A', () => {
     expect(launchFault(argvOf().filter(a => a !== gone), HOST)).toMatch(/without/);
   });
 
-  /** A Chrome whose session answers the load with `events`. */
-  function chrome(events: [string, object][], argv = argvOf(), version = 'Chrome/157.0.8103.50') {
+  const PAGE = Buffer.from(productPage('/products/some-figure'));
+  /** A Chrome whose session answers the load with `events`, and whose body ends, stalls or breaks off after PAGE. */
+  function chrome(events: [string, object][], argv = argvOf(), version = 'Chrome/157.0.8103.50', after: 'end' | 'stall' | 'break' = 'end') {
+    const pieces = [PAGE.subarray(0, 20), PAGE.subarray(20)];
     const session = Object.assign(new EventEmitter(), {
-      send: jest.fn(async (method: string, _params?: { requestId?: string }) => {
+      send: jest.fn(async (method: string, _params?: { requestId?: string }): Promise<object> => {
         if (method === 'Page.navigate') for (const [name, event] of events) session.emit(name, event);
-        return method === 'Fetch.getResponseBody' ? { body: Buffer.from(productPage('/products/some-figure')).toString('base64'), base64Encoded: true } : {};
+        if (method === 'Fetch.takeResponseBodyAsStream') return { stream: 's' };
+        if (method !== 'IO.read') return {};
+        const piece = pieces.shift();
+        if (piece) return pieces.length ? { data: piece.toString('base64'), base64Encoded: true, eof: false } : { data: piece.toString('utf8'), eof: false };
+        if (after === 'break') throw new Error('gone');
+        return after === 'stall' ? new Promise(() => undefined) : { data: '', eof: true };
       }),
     });
     const page = { setJavaScriptEnabled: jest.fn(async () => undefined), createCDPSession: async () => session };
@@ -371,8 +517,30 @@ describe('cell A', () => {
   it('does not follow a redirect and tells HTTP/1.1 from the raw headers', async () => {
     const fake = chrome([request('1'), raw({ headers: {}, headersText: 'HTTP/1.1 302' }), held({ responseStatusCode: 302 })]);
     expect(await (await prepareCell('A', SOLARIS, ENV, fake.launch)).send()).toMatchObject({ status: 302, http: '1.1', headers: [], body: '' });
-    expect(fake.calls('Fetch.getResponseBody')).toEqual([]);
+    expect(fake.calls('Fetch.takeResponseBodyAsStream')).toEqual([]);
     expect(fake.calls('Fetch.failRequest')).toEqual(['1']);
+  });
+
+  const answered = (responseHeaders: { name: string; value: string }[] = []) => [request('1'), raw(), held({ responseStatusCode: 200, responseHeaders })];
+  it.each([['break', 'connection'], ['stall', 'timeout']] as const)('a body that ends in a %s keeps its status, headers and bytes', async (after, failure) => {
+    const fake = chrome(answered([{ name: 'x-a', value: '1' }]), undefined, undefined, after);
+    const cell = await prepareCell('A', SOLARIS, ENV, fake.launch);
+    const real = global.setTimeout;
+    jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void) => real(fn, 50)) as never);
+    const got = await cell.send();
+    expect(got).toMatchObject({ status: 200, failure, cut: true, body: PAGE.toString(), http: '2' });
+    expect(got.headers).toContainEqual(['x-a', '1']);
+    expect(got.headers).toContainEqual(['set-cookie', 'a=1']);
+    expect(judge('solaris', SOLARIS, got)).toBe('served');
+  });
+
+  it.each([
+    ['shorter than announced', [{ name: 'Content-Length', value: String(PAGE.length + 1) }], true], ['as long as announced', [{ name: 'content-length', value: String(PAGE.length) }], false],
+    ['of no announced length', [], 'unknown'], ['compressed', [{ name: 'content-length', value: '9999' }, { name: 'content-encoding', value: 'br' }], 'unknown'],
+  ])('Chrome does not report a cut body: one %s', async (_what, headers, cut) => {
+    const fake = chrome(answered(headers as never));
+    const got = await (await prepareCell('A', SOLARIS, ENV, fake.launch)).send();
+    expect(got.cut ?? 'unknown').toBe(cut);
   });
 
   it.each([['Failed', 'connection'], ['TimedOut', 'timeout']])('a load that ends with %s is no answer', async (responseErrorReason, failure) => {

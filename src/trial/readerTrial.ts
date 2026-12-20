@@ -8,7 +8,7 @@
 import { parseArgs } from 'node:util';
 import { prepareCell, type Answer, type PreparedCell } from './trialCells.js';
 import { createLedger, refusalFor, TrialLedger, TrialRefused, type TrialCell, type TrialRequest, type TrialRound, type TrialStore } from './trialLedger.js';
-import { judge, reportLine } from './trialReport.js';
+import { isRefusal, judge, reportLine } from './trialReport.js';
 import { runSelftest } from './trialSelftest.js';
 
 /** The one address shape each store is asked for: what today's reader reads there. */
@@ -17,17 +17,18 @@ const PRODUCT_URL: Readonly<Record<TrialStore, RegExp>> = {
   solaris: /^https:\/\/solarisjapan\.com\/products\/[a-z0-9]+(-+[a-z0-9]+)*$/,
 };
 
-const PROXY_VARIABLES = /^(https?_proxy|all_proxy|socks_proxy|residential_proxy_url|node_use_env_proxy)$/i;
+// Whole names: the cluster puts variables such as EGRESS_PROXY_SERVICE_HOST into every pod, and no client reads them.
+const PROXY_VARIABLES = /^((https?|ftp|all|socks|auto)_proxy|socks_server|residential_proxy_url|node_use_env_proxy)$/i;
 
 export interface TrialDeps {
   env: NodeJS.ProcessEnv;
   now: () => number;
   print: (line: string) => void;
   prepare: (cell: TrialCell, url: string, env: NodeJS.ProcessEnv) => Promise<PreparedCell>;
-  selftest: (env: NodeJS.ProcessEnv, print: (line: string) => void) => Promise<boolean>;
+  selftest: (env: NodeJS.ProcessEnv, print: (line: string) => void, options: { brand?: string }) => Promise<boolean>;
 }
 
-type Command = { do: 'selftest' } | { do: 'init'; ledger: string } | { do: 'send'; ledger: string; want: TrialRequest };
+type Command = { do: 'selftest'; brand?: string } | { do: 'init'; ledger: string } | { do: 'send'; ledger: string; want: TrialRequest };
 
 function oneOf<T extends string>(value: string | undefined, allowed: readonly T[], name: string): T {
   if (!allowed.includes(value as T)) throw new TrialRefused(`--${name} must be one of ${allowed.join(', ')}`);
@@ -41,7 +42,7 @@ export function readCommand(argv: readonly string[]): Command {
   let values;
   try {
     const parsed = parseArgs({ args: [...argv], strict: true, allowPositionals: false, tokens: true, options: {
-      store: text, round: text, cell: text, attempt: text, url: text, ledger: text, exit: text, selftest: flag, 'init-ledger': flag,
+      store: text, round: text, cell: text, attempt: text, url: text, ledger: text, exit: text, brand: text, selftest: flag, 'init-ledger': flag,
     } });
     const names = parsed.tokens.flatMap(token => (token.kind === 'option' ? [token.name] : []));
     if (new Set(names).size !== names.length) throw new Error('given twice');
@@ -50,10 +51,13 @@ export function readCommand(argv: readonly string[]): Command {
     throw new TrialRefused('the arguments are not clear');
   }
   const given = Object.keys(values).length;
+  const { brand } = values;
   if (values.selftest) {
-    if (given !== 1) throw new TrialRefused('--selftest takes no other argument');
-    return { do: 'selftest' };
+    if (given !== (brand === undefined ? 1 : 2)) throw new TrialRefused('--selftest takes only --brand');
+    if (brand !== undefined && !/^[A-Za-z][A-Za-z ]{0,39}$/.test(brand)) throw new TrialRefused('--brand is not a browser name');
+    return { do: 'selftest', ...(brand !== undefined ? { brand } : {}) };
   }
+  if (brand !== undefined) throw new TrialRefused('--brand belongs to --selftest');
   if (!values.ledger?.startsWith('/')) throw new TrialRefused('--ledger must be an absolute path');
   if (values['init-ledger']) {
     if (given !== 2) throw new TrialRefused('--init-ledger takes only --ledger');
@@ -92,9 +96,10 @@ async function sendOne(ledgerPath: string, want: TrialRequest, deps: TrialDeps):
     const id = ledger.start(want, deps.now());
     const answer = await cell.send().catch((): Answer => ({ headers: [], body: '', http: 'unknown', client: { seen: 'profile' }, failure: 'client' }));
     const outcome = judge(want.store, want.url, answer);
-    let recorded = true;
+    // A client that broke may have had an answer, so nothing is recorded: it stays used and counts as a check.
+    let recorded = answer.failure !== 'client';
     try {
-      ledger.finish(id, outcome, answer.status ?? null, deps.now());
+      if (recorded) ledger.finish(id, { outcome, status: answer.status ?? null, refused: isRefusal(outcome, answer) }, deps.now());
     } catch {
       recorded = false;
     }
@@ -119,7 +124,7 @@ export async function runReaderTrial(argv: readonly string[], overrides: Partial
   try {
     const command = readCommand(argv);
     refuseProxy(deps.env);
-    if (command.do === 'selftest') return (await deps.selftest(deps.env, deps.print)) ? 0 : 1;
+    if (command.do === 'selftest') return (await deps.selftest(deps.env, deps.print, command.brand === undefined ? {} : { brand: command.brand })) ? 0 : 1;
     if (command.do === 'init') {
       createLedger(command.ledger);
       deps.print(JSON.stringify({ event: 'reader_trial_ledger_created' }));

@@ -15,33 +15,40 @@ import { judge, reportLine } from './trialReport.js';
 const SECRET = 'selftest-secret-7f3a9c';
 const PATH = '/products/selftest-figure';
 const head = `<meta http-equiv="refresh" content="0;url=/refresh"><link rel="icon" href="/icon.ico"><link rel="stylesheet" href="/style.css"><script src="/script.js"></script><script>fetch('/called')</script>`;
-const PRODUCT = `<html><head>${head}<title>Figure ${SECRET}</title><script type="application/ld+json">{"@type":"Product","url":"https://example.test${PATH}"}</script></head><body><img src="/image.png"></body></html>`;
+const PRODUCT = `<html><head>${head}<title>Figure ${SECRET}</title><script type="application/ld+json">{"@type":"Product","url":"${PATH}"}</script></head><body><img src="/image.png"></body></html>`;
 const CHECK = `<html><head>${head}<title>Verify your browser</title></head><body><h1>Quick security check</h1><script id="challenge-data" type="application/json">{"t":"${SECRET}"}</script><script id="challenge-worker" type="text/plain"></script></body></html>`;
 
-interface Scene { name: string; status: number; body: string; expect: TrialOutcome; location?: string }
+interface Scene { name: string; status: number; body: string; expect: TrialOutcome; location?: string; cut?: true }
 export const SCENES: readonly Scene[] = [
   { name: 'product', status: 200, body: PRODUCT, expect: 'served' },
   { name: 'check', status: 403, body: CHECK, expect: 'check' },
   { name: 'redirect', status: 302, body: '', expect: 'other', location: '/moved' },
+  { name: 'cut', status: 403, body: CHECK, expect: 'check', cut: true },
 ];
 
 type Seen = { method?: string; path?: string; headers: http.IncomingHttpHeaders; names: string[] };
 
-/** What is wrong with the request the server got, or undefined. */
-export function requestFault(cell: TrialCell, seen: readonly Seen[]): string | undefined {
+/** What is wrong with the request the server got, or undefined. `version` is what cell A's browser says it is. */
+export function requestFault(cell: TrialCell, seen: readonly Seen[], version = '', brand?: string): string | undefined {
   if (seen.length !== 1) return `the server counted ${seen.length} requests, not 1`;
   const [{ method, path, headers, names }] = seen;
   const agent = headers['user-agent'] ?? '';
   if (method !== 'GET' || path !== PATH || headers.cookie !== undefined) return 'the request is not a plain GET of the page without cookies';
-  if (cell === 'N') return agent === PLAIN_USER_AGENT && names.sort().join() === 'accept,connection,host,user-agent' ? undefined : 'the plain client sent other headers';
+  if (cell === 'N') return agent === PLAIN_USER_AGENT && names.sort().join() === 'accept,accept-encoding,connection,host,user-agent' ? undefined : 'the plain client sent other headers';
   if (/headless/i.test(agent)) return 'the browser calls itself headless';
-  return (cell === 'A' ? / Chrome\/\d+/ : / Chrome\/151\./).test(agent) ? undefined : 'the client sent another browser name';
+  if (cell === 'B') return / Chrome\/151\./.test(agent) ? undefined : 'the client sent another browser name';
+  const major = /^Chrome\/\d+\./.exec(version)?.[0];
+  if (major === undefined || !agent.includes(` ${major}`) || !agent.includes('Linux')) return 'the browser sent another browser name than its own';
+  const brands = String(headers['sec-ch-ua'] ?? '');
+  return brand === undefined || brands.includes(`"${brand}";v=`) ? undefined : 'the browser does not name the brand asked for';
 }
 
 export interface SelftestDeps {
   prepare: (cell: TrialCell, url: string, env: NodeJS.ProcessEnv) => Promise<PreparedCell>;
   /** How long the client stays open after its answer, for a late request to show. */
   lingerMs: number;
+  /** A name that must be in cell A's own brand list, such as `Google Chrome`. */
+  brand?: string;
 }
 
 async function runScene(cell: TrialCell, scene: Scene, env: NodeJS.ProcessEnv, print: (line: string) => void, deps: SelftestDeps): Promise<string | undefined> {
@@ -50,9 +57,11 @@ async function runScene(cell: TrialCell, scene: Scene, env: NodeJS.ProcessEnv, p
     seen.push({ method: req.method, path: req.url, headers: req.headers, names: Object.keys(req.headers) });
     res.writeHead(scene.status, {
       'content-type': 'text/html', 'set-cookie': `session=${SECRET}`, 'x-secret': SECRET, refresh: '0;url=/header-refresh', link: '</preload.css>; rel=preload; as=style',
-      'server-timing': `asn;desc="${SECRET}"`, ...(scene.location ? { location: scene.location } : {}),
+      'server-timing': `asn;desc="AS, 64500, ${SECRET}"`, ...(scene.location ? { location: scene.location } : {}),
+      ...(scene.cut ? { 'content-length': Buffer.byteLength(scene.body) + 2000 } : {}),
     });
-    res.end(scene.body);
+    if (scene.cut) res.write(scene.body, () => setTimeout(() => req.socket.destroy(), 100));
+    else res.end(scene.body);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}${PATH}`;
@@ -64,10 +73,12 @@ async function runScene(cell: TrialCell, scene: Scene, env: NodeJS.ProcessEnv, p
     const outcome = judge('solaris', url, answer);
     const want: TrialRequest = { store: 'solaris', round: 1, cell, attempt: 1, url };
     const line = reportLine(want, outcome, answer, false);
-    if (line.includes(SECRET)) return 'the output holds a planted secret';
+    if (line.includes(SECRET) || line.includes('64500')) return 'the output holds a planted secret';
     if (!line.includes('"cookieNames":["session"]')) return 'the output does not name the cookie';
     print(line.replace('"event":"reader_trial"', `"event":"reader_trial_selftest","scene":"${scene.name}"`));
-    return outcome === scene.expect ? requestFault(cell, seen) : `the outcome is ${outcome}, not ${scene.expect}`;
+    if (outcome !== scene.expect) return `the outcome is ${outcome}, not ${scene.expect}`;
+    if (scene.cut && !answer.cut) return 'the cut body is not reported';
+    return requestFault(cell, seen, answer.client.version, deps.brand);
   } catch (err) {
     return err instanceof Error ? err.message.slice(0, 200) : 'the client failed';
   } finally {
@@ -86,6 +97,6 @@ export async function runSelftest(env: NodeJS.ProcessEnv, print: (line: string) 
       if (fault !== undefined) faults.push(`cell ${cell}, ${scene.name}: ${fault}`);
     }
   }
-  print(JSON.stringify({ event: 'reader_trial_selftest_done', ok: faults.length === 0, transport: 'plain http', faults }));
+  print(JSON.stringify({ event: 'reader_trial_selftest_done', ok: faults.length === 0, transport: 'plain http', brand: deps.brand ?? 'not checked', faults }));
   return faults.length === 0;
 }

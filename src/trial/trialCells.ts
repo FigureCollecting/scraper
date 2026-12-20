@@ -39,7 +39,9 @@ export interface Answer {
   client: Client;
   /** A 103 came first. Absent where the client does not show it. */
   earlyHints?: boolean;
-  /** Why no answer came: a fixed word, never the error's text. */
+  /** The body ended early. The status, the headers and the bytes that came are kept. Absent where the client does not show it. */
+  cut?: boolean;
+  /** Why no answer came, why its body was cut, or `unreadable`: a fixed word, never the error's text. */
   failure?: string;
 }
 
@@ -95,6 +97,16 @@ function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
 const headerOf = (headers: Protocol.Network.Headers, name: string): string | undefined =>
   Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
 
+/** Small, because Chrome hands out a piece only when it is full: a stalled body loses at most the last one. */
+const PIECE_BYTES = 1024;
+
+/** Chrome does not say that a body ended early, so its length is held against the announced one, where it can be. */
+function cutShort(headers: Answer['headers'], size: number): boolean | undefined {
+  const value = (name: string) => headers.find(([key]) => key.toLowerCase() === name)?.[1];
+  const announced = value('content-length');
+  return announced === undefined || value('content-encoding') !== undefined ? undefined : size < Number(announced);
+}
+
 /**
  * Load `url` and stop it at the first answer: the answer is taken while Chrome holds it back, then the load is
  * failed, so the page is never shown and nothing in it (refresh, script, style, icon) is ever read by Chrome.
@@ -109,20 +121,29 @@ async function loadOnce(cdp: CDPSession, url: string, version: string): Promise<
   const rawAnswer = new Promise<Protocol.Network.ResponseReceivedExtraInfoEvent>(resolve => { cdp.on('Network.responseReceivedExtraInfo', resolve); });
 
   let started = false;
-  const first = new Promise<Pick<Answer, 'status' | 'headers' | 'body' | 'failure'>>((resolve, reject) => {
+  let status: number | undefined;
+  let headers: Answer['headers'] = [];
+  const pieces: Buffer[] = [];
+  const readBody = async (requestId: string): Promise<void> => {
+    const { stream } = await cdp.send('Fetch.takeResponseBodyAsStream', { requestId });
+    for (;;) {
+      const piece = await cdp.send('IO.read', { handle: stream, size: PIECE_BYTES });
+      pieces.push(Buffer.from(piece.data, piece.base64Encoded ? 'base64' : 'utf8'));
+      if (piece.eof) return;
+    }
+  };
+  /** Resolves with why the load failed, or undefined when the whole answer was read. */
+  const loaded = new Promise<string | undefined>((resolve, reject) => {
     const onPaused = async (e: Protocol.Fetch.RequestPausedEvent): Promise<void> => {
       const stop = () => cdp.send('Fetch.failRequest', { requestId: e.requestId, errorReason: 'Aborted' });
       if (e.responseErrorReason !== undefined) {
-        resolve({ headers: [], body: '', failure: e.responseErrorReason === 'TimedOut' ? 'timeout' : 'connection' });
+        resolve(e.responseErrorReason === 'TimedOut' ? 'timeout' : 'connection');
         await stop();
       } else if (e.responseStatusCode !== undefined) {
-        const redirect = e.responseStatusCode >= 300 && e.responseStatusCode < 400;
-        const raw = redirect ? { body: '', base64Encoded: false } : await cdp.send('Fetch.getResponseBody', { requestId: e.requestId });
-        resolve({
-          status: e.responseStatusCode,
-          headers: (e.responseHeaders ?? []).map(h => [h.name, h.value]),
-          body: Buffer.from(raw.body, raw.base64Encoded ? 'base64' : 'utf8').toString('utf8'),
-        });
+        status = e.responseStatusCode;
+        headers = (e.responseHeaders ?? []).map(h => [h.name, h.value]);
+        const redirect = status >= 300 && status < 400;
+        resolve(redirect ? undefined : await readBody(e.requestId).then(() => undefined, () => 'connection'));
         await stop();
       } else if (started) {
         await stop();
@@ -136,14 +157,20 @@ async function loadOnce(cdp: CDPSession, url: string, version: string): Promise<
   await cdp.send('Network.enable');
   await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }, { urlPattern: '*', requestStage: 'Response' }] });
   cdp.send('Page.navigate', { url }).catch(() => undefined); // it ends with the failed load
-  const answer = (await within(first, ANSWER_TIMEOUT_MS)) ?? { headers: [], body: '', failure: 'timeout' };
-  const raw = answer.status === undefined ? undefined : await within(rawAnswer, 1000);
+  const ended = await within(loaded.then(failure => ({ failure })), ANSWER_TIMEOUT_MS);
+  const failure = ended ? ended.failure : 'timeout';
+  const body = Buffer.concat(pieces);
+  const cut = status === undefined ? undefined : failure !== undefined ? true : cutShort(headers, body.length);
+  const raw = status === undefined ? undefined : await within(rawAnswer, 1000);
   const cookies = raw ? (headerOf(raw.headers, 'set-cookie') ?? '').split('\n').filter(Boolean) : [];
   const agent = headerOf(sentHeaders, 'user-agent');
   const brands = headerOf(sentHeaders, 'sec-ch-ua');
   return {
-    ...answer,
-    headers: [...answer.headers, ...cookies.map((value): [string, string] => ['set-cookie', value])],
+    ...(status !== undefined ? { status } : {}),
+    ...(cut !== undefined ? { cut } : {}),
+    ...(failure !== undefined ? { failure } : {}),
+    headers: [...headers, ...cookies.map((value): [string, string] => ['set-cookie', value])],
+    body: body.toString('utf8'),
     // Chrome gives the raw header text for HTTP/1 only; HTTP/3 is off.
     http: raw === undefined ? 'unknown' : raw.headersText !== undefined ? '1.1' : '2',
     client: { seen: 'sent', version, ...(agent ? { agent } : {}), ...(brands ? { brands } : {}) },
@@ -178,32 +205,40 @@ async function prepareA(url: string, env: NodeJS.ProcessEnv, launch: (options: L
 function sendPlain(url: string): Promise<Answer> {
   return new Promise(resolve => {
     let earlyHints = false;
+    let res: http.IncomingMessage | undefined;
+    const chunks: Buffer[] = [];
     const lib = url.startsWith('https:') ? https : http;
-    const req = lib.request(url, { method: 'GET', agent: false, headers: { 'User-Agent': PLAIN_USER_AGENT, Accept: '*/*' } });
+    const req = lib.request(url, { method: 'GET', agent: false, headers: { 'User-Agent': PLAIN_USER_AGENT, Accept: '*/*', 'Accept-Encoding': 'identity' } });
     const client: Client = { agent: String(req.getHeader('user-agent')), seen: 'sent' };
-    const finish = (answer: Omit<Answer, 'client' | 'earlyHints'>): void => {
+    /** The answer as far as it came. `failure` says why it stopped early; only the first call counts. */
+    const finish = (failure?: string): void => {
       clearTimeout(timer);
-      resolve({ ...answer, client, earlyHints });
-      req.destroy();
-    };
-    const fail = (failure: string): void => finish({ headers: [], body: '', http: 'unknown', failure });
-    const timer = setTimeout(() => fail('timeout'), ANSWER_TIMEOUT_MS);
-    req.on('information', info => { earlyHints ||= info.statusCode === 103; });
-    req.on('error', () => fail('connection'));
-    req.on('response', res => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      const done = (): void => {
+      if (res === undefined) {
+        resolve({ headers: [], body: '', http: 'unknown', client, earlyHints, failure });
+      } else {
         const headers: [string, string][] = [];
         for (let i = 0; i < res.rawHeaders.length; i += 2) headers.push([res.rawHeaders[i], res.rawHeaders[i + 1]]);
-        finish({ status: res.statusCode, headers, body: Buffer.concat(chunks).toString('utf8'), http: res.httpVersion });
-      };
-      res.on('data', (chunk: Buffer) => {
+        const readable = /^(identity)?$/i.test(res.headers['content-encoding'] ?? '');
+        const word = readable ? failure : 'unreadable';
+        resolve({
+          status: res.statusCode, headers, body: readable ? Buffer.concat(chunks).toString('utf8') : '', http: res.httpVersion, client, earlyHints,
+          cut: failure !== undefined, ...(word !== undefined ? { failure: word } : {}),
+        });
+      }
+      req.destroy();
+    };
+    const timer = setTimeout(() => finish('timeout'), ANSWER_TIMEOUT_MS);
+    req.on('information', info => { earlyHints ||= info.statusCode === 103; });
+    req.on('error', () => finish('connection'));
+    req.on('response', answer => {
+      res = answer;
+      let size = 0;
+      answer.on('data', (chunk: Buffer) => {
         chunks.push(chunk);
-        if ((size += chunk.length) > MAX_BODY_BYTES) done();
+        if ((size += chunk.length) > MAX_BODY_BYTES) finish('size');
       });
-      res.on('end', done);
-      res.on('error', () => fail('connection'));
+      answer.on('end', () => finish());
+      answer.on('error', () => finish('connection'));
     });
     req.end();
   });
@@ -212,6 +247,8 @@ function sendPlain(url: string): Promise<Answer> {
 /** Today's reader with two differences: redirects are not followed, and no stored cookie is ever added. */
 async function sendImpit(url: string): Promise<Answer> {
   let headers: [string, string][] = [];
+  let failure: string | undefined;
+  const wordFor = (err: unknown): string => (/timeout/i.test((err as Error).name) ? 'timeout' : 'connection');
   const makeImpit: MakeImpit = async (browser, cookieJar, timeout) => {
     const { Impit } = await import('impit');
     const impit = new Impit({ browser: browser as never, followRedirects: false, timeout, cookieJar: cookieJar as never });
@@ -219,7 +256,17 @@ async function sendImpit(url: string): Promise<Answer> {
       fetch: async (target: string, init: object) => {
         const res = await impit.fetch(target, init);
         headers = [...res.headers.entries()];
-        return res;
+        // Read piece by piece, so that a body that breaks off leaves what came before.
+        const text = async (): Promise<string> => {
+          const chunks: Uint8Array[] = [];
+          try {
+            for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) chunks.push(chunk);
+          } catch (err) {
+            failure = wordFor(err);
+          }
+          return Buffer.concat(chunks).toString('utf8');
+        };
+        return { status: res.status, url: res.url, headers: res.headers, text };
       },
     } as never;
   };
@@ -227,9 +274,9 @@ async function sendImpit(url: string): Promise<Answer> {
   const fetchDetail = createImpitFetchDetailed(makeImpit, { store: { cookiesFor: () => undefined, userAgentFor: () => undefined } });
   try {
     const { status, body } = await fetchDetail(url, { browser: DEFAULT_PROFILE });
-    return { status, headers, body, http: 'unknown', client };
+    return { status, headers, body, http: 'unknown', client, cut: failure !== undefined, ...(failure !== undefined ? { failure } : {}) };
   } catch (err) {
-    return { headers: [], body: '', http: 'unknown', client, failure: /timeout/i.test((err as Error).name) ? 'timeout' : 'connection' };
+    return { headers: [], body: '', http: 'unknown', client, failure: wordFor(err) };
   }
 }
 
