@@ -86,7 +86,7 @@ import { classifyFetchFailure } from '../services/failureClassifier.js';
 import type { FetchFailureReport, ReportFetchFailure } from '../services/failureReporter.js';
 import type { TraceItem } from '../telemetry.js';
 import type { CrawlerConfig, CrawlerMode } from './config.js';
-import type { Ledger, LedgerEntry, LedgerGapBand, LedgerGapOrigin, LedgerRange, LedgerStore, LedgerVia } from './ledger.js';
+import type { Ledger, LedgerEntry, LedgerGapBand, LedgerGapOrigin, LedgerRange, LedgerRefusedPage, LedgerStore, LedgerVia } from './ledger.js';
 import { isSafeRotatingName } from '../utils/rotatingName.js';
 import {
   createFileListsStateStore,
@@ -476,7 +476,25 @@ export type ListsAlternation = 'off' | 'outside-window' | 'lists' | 'tap' | 'fal
 /** Why the lists DRAIN stopped short. */
 export type ListsDrainStopReason = StopReason | 'store-stopped';
 
-type PageOutcome = { kind: 'page'; items: CatalogItem[]; hasMore: boolean; pageCap?: true } | { kind: 'stopped'; reason: StopReason };
+/** `refused` = the engine asked the store for the page and it failed (its 502), so asking again costs the store. */
+type PageStopped = { kind: 'stopped'; reason: StopReason; refused?: true };
+type PageOutcome = { kind: 'page'; items: CatalogItem[]; hasMore: boolean; pageCap?: true } | PageStopped;
+
+/** A refused backfill page is asked again after a day, then once a week while it keeps failing. */
+const REFUSED_FIRST_WAIT_MS = 24 * 60 * 60_000;
+const REFUSED_NEXT_WAIT_MS = 7 * REFUSED_FIRST_WAIT_MS;
+
+/**
+ * What is left of the wait a refused page owes, or `garbled` when the saved note cannot be trusted: the caller
+ * then starts the long wait, because an unreadable note must never mean "ask now".
+ */
+function refusedWaitMs(refused: unknown, nowMs: number): number | 'garbled' {
+  const note = (typeof refused === 'object' && refused !== null ? refused : {}) as Partial<LedgerRefusedPage>;
+  const at = typeof note.at === 'string' ? Date.parse(note.at) : Number.NaN;
+  // A time more than one wait ahead is no clock skew.
+  if (!isLedgerPage(note.page) || !Number.isSafeInteger(note.failures) || note.failures! < 1 || !(at <= nowMs + REFUSED_NEXT_WAIT_MS)) return 'garbled';
+  return Math.max(0, at + (note.failures === 1 ? REFUSED_FIRST_WAIT_MS : REFUSED_NEXT_WAIT_MS) - nowMs);
+}
 
 /** One seed list the pass will actually poll, plus the declared ids that collapsed onto its url. */
 interface SeedListTarget {
@@ -969,8 +987,8 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
     axis: Phase,
     shape: { label: string; parse: (body: Record<string, unknown>) => T | undefined },
     headers?: Record<string, string>,
-  ):Promise<{ kind: 'ok'; value: T } | { kind: 'stopped'; reason: StopReason }> => {
-    const stop = (reason: StopReason): { kind: 'stopped'; reason: StopReason } => {
+  ): Promise<{ kind: 'ok'; value: T } | PageStopped> => {
+    const stop = (reason: StopReason): PageStopped => {
       st.stopped = true;
       return { kind: 'stopped', reason };
     };
@@ -1057,7 +1075,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
         httpStatus: res.status,
         message: `catalog GET answered ${res.status}${reason !== undefined ? `: ${reason}` : ''}`,
       });
-      return stop('failed');
+      return { ...stop('failed'), ...(res.status === 502 ? { refused: true as const } : {}) };
     }
     let body: unknown;
     try {
@@ -1114,8 +1132,36 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
   const fetchPage = (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> => {
     // Page 1 of a store we know items of cannot honestly be empty; only the engine can say so AND name who
     // answered, so it is told (the `x-known-items` header) and fails an empty page 1 itself.
-    const known = page === 1 && Object.keys(st.ledger!.enqueued).length > 0 ? { 'x-known-items': '1' } : undefined;
-    return fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase, known);
+    // The phase goes with it, so the row the engine writes is the one this crawler's own rows use (listingTarget).
+    const known = page === 1 && Object.keys(st.ledger!.enqueued).length > 0;
+    return fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase, { 'x-list-axis': phase, ...(known ? { 'x-known-items': '1' } : {}) });
+  };
+
+  /**
+   * The store refused a backfill page: keep the cursor, and note the refusal so the next passes wait
+   * (refusedWaitMs). Nothing about the end of the catalogue is recorded.
+   */
+  const noteRefusedPage = async (st: StoreState, page: number, cursor: number): Promise<void> => {
+    const b = st.ledger!.backfill;
+    b.refused = { page, failures: b.refused?.page === page ? b.refused.failures + 1 : 1, at: iso() };
+    b.cursor = cursor;
+    b.updatedAt = iso();
+    await persist(st);
+  };
+
+  /** Whether the backfill must still leave a refused page alone. A note that cannot be read starts the long wait. */
+  const waitsForRefusedPage = async (st: StoreState): Promise<boolean> => {
+    const b = st.ledger!.backfill;
+    if (b.refused === undefined) return false;
+    const left = refusedWaitMs(b.refused, now());
+    if (left === 'garbled') {
+      logger.warn('[CRAWLER] backfill: the refused-page note is unreadable, waiting 7 days', { siteId: st.siteId });
+      b.refused = { page: isLedgerPage(b.cursor) ? b.cursor : 2, failures: 2, at: iso() };
+      await persist(st);
+      return true;
+    }
+    if (left > 0) logger.info('[CRAWLER] backfill waits: the store refused this page', { siteId: st.siteId, ...b.refused, hoursLeft: Math.ceil(left / 3_600_000) });
+    return left > 0;
   };
 
   /**
@@ -1369,13 +1415,16 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
         return;
       }
     }
+    // (No await without a note: a store that owes no wait keeps its turn among the parallel stores.)
+    if (b.refused !== undefined && (await waitsForRefusedPage(st))) return;
     if (isPooled(st.siteId)) return pooledBackfill(st);
 
     // Resume the saved cursor; otherwise start just past the recent phase's deepest page (page 2 at minimum).
     let cursor = b.cursor ?? Math.max(2, st.deepestRecentPage + 1);
     for (let i = 0; i < config.backfillPagesPerRun; i++) {
       const out = await fetchPage(st, cursor, 'backfill');
-      if (out.kind !== 'page') return;
+      if (out.kind !== 'page') return out.refused ? noteRefusedPage(st, cursor, cursor) : undefined;
+      if (b.refused?.page === cursor) delete b.refused; // saved with the page, below
       st.summary.pagesFetched++;
       st.summary.backfillPages++;
       const { allAttempted } = await processPage(st, out.items, 'backfill');
@@ -1535,7 +1584,8 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       fetched++;
       st.summary.pagePicks!.push(page);
       const out = await fetchPage(st, page, 'backfill');
-      if (out.kind !== 'page') return;
+      if (out.kind !== 'page') return out.refused ? noteRefusedPage(st, page, lowestUnvisited(start, visited)) : undefined;
+      if (b.refused?.page === page) delete b.refused; // saved by the commit below
       st.summary.pagesFetched++;
       st.summary.backfillPages++;
       const { allAttempted } = await processPage(st, out.items, 'backfill');

@@ -123,7 +123,7 @@ describe('a refused listing is an error, never nothing new', () => {
     expect(await p.run()).toMatchObject({ errors: 1, pagesFetched: 0, recentNew: 0, exhausted: false });
     expect(extractListing).not.toHaveBeenCalled();
     expect(e.rows).toHaveLength(1);
-    expect(e.rows[0]).toMatchObject({ site: 'shop', kind: 'listing', origin: 'crawler', target: 'fc:listing/shop?page=1', reasonClass, httpStatus, transport: 'http', rulesetVersion: '1.2.3' });
+    expect(e.rows[0]).toMatchObject({ site: 'shop', kind: 'listing', origin: 'crawler', target: 'fc:listing/shop?axis=recent&page=1', reasonClass, httpStatus, transport: 'http', rulesetVersion: '1.2.3' });
     expect(e.rows[0].message).toMatch(new RegExp(`^${reason} \\(refusedBy=\\S+ .* kind=\\S+ len=\\S+\\)$`));
     expect(p.crawlerRows).toEqual([]); // one row, not two
   });
@@ -134,13 +134,23 @@ describe('a refused listing is an error, never nothing new', () => {
     await p.run();
     expect(await p.run()).toMatchObject({ skipped: 1, pagesFetched: 0 });
     expect(e.fetched).toEqual([1]);
+    expect(p.crawlerRows).toMatchObject([{ reasonClass: 'cooldown' }]);
+    expect(p.crawlerRows[0].target).toBe(e.rows[0].target); // the refusal and the stop after it are one row
+  });
+
+  it.each([['recent', 'axis=recent&page=3'], ['backfill', 'axis=backfill&page=3'], ['seed', 'page=3'], [undefined, 'page=3']])('the row names the phase that asked (%s)', async (axis, where) => {
+    const e = engine(() => ({ status: 403, body: 'no' }));
+    const call = request(e.app).get('/catalog?store=shop&page=3');
+    await (axis === undefined ? call : call.set('x-list-axis', axis));
+    expect(e.rows.map(r => r.target)).toEqual([`fc:listing/shop?${where}`]);
   });
 
   it('a refused backfill page is never an end of the catalogue', async () => {
     const e = engine(() => ({ status: 403, body: 'no' }));
     const p = await pass(e, knowing(1), { mode: 'backfill', phases: phasesForMode('backfill') });
-    await p.run();
     expect(await p.run()).toMatchObject({ errors: 1, exhausted: false });
+    expect(await p.run()).toMatchObject({ errors: 0, exhausted: false }); // it waits a day before it asks again
+    expect(e.fetched).toEqual([2]);
     expect((await p.ledger()).backfill.exhaustCandidateCursor).toBeUndefined();
   });
 

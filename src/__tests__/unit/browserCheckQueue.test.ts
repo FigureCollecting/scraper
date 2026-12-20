@@ -113,6 +113,22 @@ it('the trial belongs to one sender: while it is out, a list page and a second f
   expect(rig.queue.getStats()).toMatchObject({ completed: 1, failed: 1 });
 });
 
+it('a figure that goes first claims the trial: a list page asked during its answer is not sent', async () => {
+  start(20_000);
+  rig.enqueue(item(1));
+  await advance(31 * MIN, 5000);
+  refusing = false;
+  const catalog = assembleCatalog({
+    profiles: buildProfileRegistry(rig.registry.allStores()), getRulesetForUrl: url => rig.registry.getRulesetForUrl(url),
+    fetchSearch: async url => (await rig.transport(url)).body, fetchSearchDetail: url => rig.transport(url), challengeCooldown: rig.cooldown, hostClock: rig.clock,
+  });
+  rig.enqueue(item(2));
+  await advance(5000, 500);
+  expect(rig.sends.map(s => s.url)).toEqual([item(1), item(2)]);
+  expect(await catalog.catalog('shop', 1)).toMatchObject({ status: 'cooldown' });
+  expect(rig.sends).toHaveLength(2);
+});
+
 it.each(['off', SHOP])('an image of the store never takes a trial that is out, and takes it when it is free (host clock %s)', async clockScope => {
   rig = makeRig({ specs: STORES, clockScope, latencyMs: 20_000, answer: () => refusal });
   rig.enqueue(item(1));

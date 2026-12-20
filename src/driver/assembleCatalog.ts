@@ -81,6 +81,8 @@ export type CatalogResult =
 export interface CatalogAsk {
   /** The caller's ledger already holds items of this store, so an empty first page is an error. */
   known?: boolean;
+  /** The crawl phase that asks. The failure row's target carries it, as the crawler's own rows do. */
+  axis?: 'recent' | 'backfill';
 }
 
 /**
@@ -586,8 +588,8 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         /**
          * The store answered, and not with a list page: one failure row naming who refused (refusalFacts; the
          * answer's own text never reaches it), and `failed`, so no caller reads the page as "nothing new" or as
-         * the end. Written here because only the engine saw the answer. The row is one per page, whichever phase
-         * asked, so repeats update it.
+         * the end. Written here because only the engine saw the answer. The target is the crawler's own for the
+         * same list, so a refusal, its repeats and the cooldown after it are one row.
          */
         const refused = (reason: string, reasonClass: FetchReasonClass): CatalogResult => {
           const facts = formatRefusal(refusalFactsOf({ ...(typeof answer === 'string' ? {} : answer), html: body }));
@@ -598,7 +600,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
           try {
             void Promise.resolve(report({
               site: siteId,
-              target: `fc:listing/${siteId}?page=${pageNo}`,
+              target: `fc:listing/${siteId}?${ask.axis !== undefined ? `axis=${ask.axis}&` : ''}page=${pageNo}`,
               kind: 'listing',
               origin: 'crawler',
               reasonClass,

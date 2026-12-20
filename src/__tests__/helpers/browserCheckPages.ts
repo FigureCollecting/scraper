@@ -39,6 +39,10 @@ export const CHECKS: readonly [name: string, page: string][] = [
   ['the connection page', CHECK_CONNECTION],
 ];
 
+/** `page` at the size of the real ones: `title` characters of style before its title, `body` before its h1 and markers. */
+export const padded = (page: string, title: number, body: number): string =>
+  page.replace('<head>', `<head><style>${'a{} '.repeat(title / 4)}</style>`).replace('<body>', `<body><style>${'b{} '.repeat(body / 4)}</style>`);
+
 const PRODUCT_TEXT = 'Verify your browser. Quick security check. Confirm you’re human to continue. Browser verification.';
 
 /** Real answers that carry some of the same words or scripts, and are not checks. */
@@ -49,5 +53,17 @@ export const NOT_CHECKS: readonly [name: string, page: string][] = [
   ['a product page that loads the library and a Turnstile form', '<html><head><script id="human-signals-library" src="/x.js"></script><title>Figure - Example Store</title></head><body><h1>Figure</h1><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>'],
   ['an article with the title and no marker', '<html><head><title>Verify your browser</title></head><body><h1>How to verify your browser</h1></body></html>'],
   ['a page with only one of the two challenge scripts', '<html><head><title>Browser verification</title></head><body><script id="challenge-data" type="application/json">{}</script></body></html>'],
+  ...([
+    ['an svg', '<svg><title>Verify your browser</title></svg>'],
+    ['a script', '<script>var t = "<title>Verify your browser</title><h1>Quick security check</h1>"</script>'],
+    ['a comment', '<!-- <title>Verify your browser</title><h1>Quick security check</h1> -->'],
+    ['a second title and h1', '<h1>Figure</h1><title>Verify your browser</title><h1>Quick security check</h1>'],
+    ['a second title before the h1', '<title>Verify your browser</title>'],
+    ['a template','<template><h1>Quick security check</h1></template>'],
+  ] as const).map(([where, part]): [string, string] => [
+    `a product page with the check's title or h1 in ${where}`,
+    `<html><head><title>Figure - Example Store</title></head><body>${part}<h1>Figure</h1><i id="challenge-data"></i><i id="challenge-worker"></i></body></html>`,
+  ]),
+  ['a page without a title whose svg has the check\'s title', '<html><body><svg><title>Verify your browser</title></svg><i id="challenge-data"></i><i id="challenge-worker"></i></body></html>'],
   ['an empty body', ''],
 ];
