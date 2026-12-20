@@ -16,7 +16,7 @@ import { classifyFetchFailure } from '../../services/failureClassifier';
 import { observeGate } from '../../services/gateSignal';
 import { createImpitFetchers } from '../../services/impitFetch';
 import { bodyKindOf, refusalFactsOf } from '../../services/refusalFacts';
-import { CHECKS, CHECK_BUTTON, CHECK_CONNECTION, NOT_CHECKS } from '../helpers/browserCheckPages';
+import { CHECKS, CHECK_BUTTON, CHECK_CONNECTION, NOT_CHECKS, padded } from '../helpers/browserCheckPages';
 
 const HOST = 'store.example.test';
 const URL_JS = `https://${HOST}/products/figure.js`;
@@ -41,6 +41,26 @@ describe('the detector', () => {
   it.each(NOT_CHECKS)('%s is not', (_name, page) => {
     expect(isBrowserCheck(page)).toBe(false);
     expect(bodyKindOf(page)).not.toBe('browser-check');
+  });
+
+  it.each(CHECKS.flatMap(([name, page]) => [[1600, 4096], [1600, 28_000], [100, 56_000]].map(([title, body]) => [name, title, body, page] as const)))(
+    '%s is found at the real sizes (title %d in, markers %d further)', (_name, title, body, page) => {
+      expect(isBrowserCheck(padded(page, title, body))).toBe(true);
+    });
+
+  it.each([
+    ['upper case tags', (p: string) => p.replace(/<(\/?)(title|h1)/g, (_m, s, t) => `<${s}${t.toUpperCase()}`)],
+    ['a title with an attribute and line breaks', (p: string) => p.replace(/<title>([^<]*)/, '<title lang="en">\n  $1\n')],
+    ['a byte order mark and a leading comment', (p: string) => `\uFEFF<!-- x -->${p}`],
+    ['letters that grow in lower case before the title', (p: string) => p.replace('<head>', `<head><meta content="${'İ'.repeat(50)}">`)],
+  ])('is found with %s', (_what, change) => {
+    for (const [, page] of CHECKS) expect(isBrowserCheck(change(page))).toBe(true);
+  });
+
+  it('reads a hostile page in a moment', () => {
+    const started = process.hrtime.bigint();
+    for (const part of ['<script', '<title', '<h1', '<!--', '<svg>', '<', '<title>a</title', '<h1><h1>']) isBrowserCheck(`<html>${part.repeat(20_000)}`);
+    expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(1000);
   });
 
   it('a value that is not text is not, and markers past the head of a huge page are not read', () => {
@@ -96,6 +116,12 @@ describe('observeGate: a check stops the host, on any host', () => {
     const cooldown = register();
     expect(judge(cooldown, '<html><body>Forbidden</body></html>', 403)).toBe('other');
     expect(cooldown.isOpen(HOST)).toBe(false);
+  });
+
+  it('a check the real browser met opens the browser lane\'s 3 h minimum', () => {
+    const cooldown = register();
+    judge(cooldown, CHECK_BUTTON, 200, 'browser');
+    expect(cooldown.remaining(HOST)).toBe(180 * MIN);
   });
 
   it('marks stored cookies stale', () => {
@@ -163,6 +189,17 @@ describe('the other readers: a search, a detail page and a follow-up stop the ho
     await lookup.lookup('marin');
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(ruleset.extractCandidates).not.toHaveBeenCalled();
+  });
+
+  it.each(CHECKS)('after %s, the search, the listing and a detail page each owe the trial', async (_name, body) => {
+    const answer = jest.fn(async () => ({ body, status: 403 }));
+    const searched = register();
+    await assembleLookup(base(searched, answer) as any).lookup('marin');
+    const listed = register();
+    await assembleCatalog(base(listed, answer) as any).catalog('store', 1);
+    const confirmed = register();
+    await assembleResolve({ profiles: buildProfileRegistry([caps]), getRulesetForUrl: () => ruleset, fetchDetail: async () => ({ html: body, statusCode: 403 }), challengeCooldown: confirmed } as any).resolve('store', ['1']);
+    expect([searched, listed, confirmed].map(c => [c.isOpen(HOST), c.oneFirst(HOST)])).toEqual([[true, true], [true, true], [true, true]]);
   });
 
   it('a declared list page', async () => {

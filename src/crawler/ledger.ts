@@ -11,7 +11,8 @@
  *                             via?, lastVia? } },               // which source wrote it first / last (LedgerVia)
  *     backfill: { cursor: number|null,                          // next page to backfill
  *                 exhaustCandidateCursor?, exhaustCandidateAt?, // one empty sighting (unconfirmed)
- *                 exhaustedAt?, updatedAt? },                   // confirmed end-of-catalog
+ *                 exhaustedAt?,                                 // confirmed end-of-catalog
+ *                 refused?: { page, failures, at }, updatedAt? }, // a refused page, asked again later
  *     recent:   { lastRunAt?, lastNewCount?,
  *                 pagePool?: { visited: [[from, to, at], ...],      // backfill page pool (QB-U24): pages
  *                              drift?: { ids, pageSize } } },     // above backfill.cursor already visited,
@@ -88,7 +89,20 @@ export interface LedgerBackfill {
   exhaustCandidateAt?: string;
   /** Set once TWO consecutive runs saw the same cursor empty; cleared when items reappear. */
   exhaustedAt?: string;
+  /**
+   * The page the store last refused to a backfill, how many times in a row, and when: the backfill waits before
+   * it asks again (refusedWaitMs). Absent = nothing refused. A build that does not know it keeps it untouched.
+   */
+  refused?: LedgerRefusedPage;
   updatedAt?: string;
+}
+
+export interface LedgerRefusedPage {
+  page: number;
+  /** Refusals in a row, the last one included. */
+  failures: number;
+  /** ISO-8601 instant of the last refusal. */
+  at: string;
 }
 
 /**

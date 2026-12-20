@@ -4,8 +4,9 @@
  * HTTP: 200 `{ siteId, page, url, items:[{itemId,url?,collectUrl?}], collectUrls, hasMore, nextPage?,
  * count }` · 400 bad input · 422 `unsupported` (no listing axis / parser) · 503 `cooldown` with
  * `Retry-After` (the host is cooling from a CF challenge) · 502 `catalog failed`. Never a 500. Injected.
- * The request header `x-known-items: 1` says the caller already knows items of the store: an empty first page is then a 502. A 502 with
- * `reported: true` has its failure row written. `pageCap: true` on a 200 = the store answered 400 past its
+ * The request header `x-known-items: 1` says the caller already knows items of the store: an empty first page
+ * is then a 502. `x-list-axis: recent | backfill` names the phase that asks, for the failure row. A 502 with
+ * `reported: true` has that row written. `pageCap: true` on a 200 = the store answered 400 past its
  * last page.
  *
  * GET /catalog?store=<siteId>&range=1&from=<id>&count=<n> — the ID-RANGE axis of the same feed: a
@@ -32,7 +33,7 @@
  * `list` = one fetch (seed result + `group`); a 502 adds `failure`, `blocked` and `upstreamStatus`.
  */
 import { Router, type Request, type Response } from 'express';
-import type { Catalog } from '../driver/assembleCatalog.js';
+import type { Catalog, CatalogAsk } from '../driver/assembleCatalog.js';
 
 /** A positive integer from the raw query value; undefined when absent; null when present but invalid. */
 const parsePositiveInt = (p: unknown): number | undefined | null => {
@@ -182,7 +183,12 @@ export function createCatalogRoute(catalog: Catalog): Router {
       }
     }
     try {
-      const result = await (req.get('x-known-items') === '1' ? catalog.catalog(store, page, { known: true }) : catalog.catalog(store, page));
+      const axis = req.get('x-list-axis');
+      const ask: CatalogAsk = {
+        ...(req.get('x-known-items') === '1' ? { known: true } : {}),
+        ...(axis === 'recent' || axis === 'backfill' ? { axis } : {}),
+      };
+      const result = await (Object.keys(ask).length > 0 ? catalog.catalog(store, page, ask) : catalog.catalog(store, page));
       switch (result.status) {
         case 'ok': {
           const { status: _status, ...body } = result;

@@ -109,15 +109,44 @@ export function isCloudflareBlockPage(html: string): boolean {
 
 /** Only the head of a page is read for a browser check: its title and markers sit in the first few KB. */
 const CHECK_HEAD = 64 * 1024;
-/** The whole <title> or the first <h1> of the storefront platform's own browser-check pages. */
-const CHECK_WORDING =
-  /<title>\s*(?:Verify your browser|Browser verification)\s*<\/title>|<h1[^>]{0,200}>\s*(?:Quick security check|Verifying your browser)\s*<\/h1>/i;
+/** The document title, or the first h1, of the storefront platform's own browser-check pages (lower case). */
+const CHECK_TITLES: readonly (string | undefined)[] = ['verify your browser', 'browser verification'];
+const CHECK_H1S: readonly (string | undefined)[] = ['quick security check', 'verifying your browser'];
 /** What those pages are built from: the human-signals library, the Turnstile script, or the script pair below. */
 const CHECK_LIBRARY = /id=["']human-signals-library["']|challenges\.cloudflare\.com\/turnstile/i;
 const CHECK_DATA = /id=["']challenge-data["']/i;
 const CHECK_WORKER = /id=["']challenge-worker["']/i;
 /** The same check as Cloudflare serves it under the platform's template; it also carries `_cf_chl_opt`. */
-const CHECK_CF_TITLE = /<title>\s*Verifying your connection\.{3}\s*<\/title>/i;
+const CHECK_CF_TITLE = 'verifying your connection...';
+
+/** Elements whose content is not the document's own text: a title in an svg or a script names nothing. */
+const NOT_DOCUMENT_TEXT: readonly string[] = ['script', 'style', 'svg', 'template', 'noscript', 'textarea', 'iframe'];
+
+/**
+ * The document's own first title and first h1: lower case, whitespace collapsed. One pass over the text, with
+ * every search going forward, so a hostile page costs no more than its length.
+ */
+function ownHeadings(head: string): { title?: string; h1?: string } {
+  const text = head.toLowerCase();
+  const found: { title?: string; h1?: string } = {};
+  let at = text.indexOf('<');
+  while (at !== -1 && (found.title === undefined || found.h1 === undefined)) {
+    let end = at + 1;
+    const name = /^<([a-z][a-z0-9]*)/.exec(text.slice(at, at + 12))?.[1];
+    if (text.startsWith('<!--', at)) {
+      end = text.indexOf('-->', at + 4);
+    } else if (name !== undefined && NOT_DOCUMENT_TEXT.includes(name)) {
+      end = text.indexOf(`</${name}`, at);
+    } else if (name === 'title' || name === 'h1') {
+      const open = text.indexOf('>', at);
+      end = open === -1 ? -1 : text.indexOf(`</${name}`, open);
+      if (end !== -1) found[name] ??= text.slice(open + 1, end).replace(/\s+/g, ' ').trim();
+    }
+    if (end === -1) break; // never closed: nothing after it is the document's own
+    at = text.indexOf('<', end + 1);
+  }
+  return found;
+}
 
 /**
  * Whether `html` is the storefront platform's browser check ("Verify your browser", "confirm you're human"),
@@ -129,8 +158,9 @@ export function isBrowserCheck(html: string): boolean {
   if (typeof html !== 'string') return false;
   const head = html.slice(0, CHECK_HEAD);
   if (!head.trimStart().startsWith('<')) return false;
-  if (CHECK_CF_TITLE.test(head)) return head.includes('_cf_chl_opt');
-  return CHECK_WORDING.test(head) && (CHECK_LIBRARY.test(head) || (CHECK_DATA.test(head) && CHECK_WORKER.test(head)));
+  const { title, h1 } = ownHeadings(head);
+  if (title === CHECK_CF_TITLE) return head.includes('_cf_chl_opt');
+  return (CHECK_TITLES.includes(title) || CHECK_H1S.includes(h1)) && (CHECK_LIBRARY.test(head) || (CHECK_DATA.test(head) && CHECK_WORKER.test(head)));
 }
 
 /** Whether `html` is any page a store's gate serves instead of the real one: Cloudflare's, or a browser check. */

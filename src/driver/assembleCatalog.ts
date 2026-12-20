@@ -84,6 +84,8 @@ export type CatalogResult =
 export interface CatalogAsk {
   /** The caller's ledger already holds items of this store, so an empty first page is an error. */
   known?: boolean;
+  /** The crawl phase that asks. The failure row's target carries it, as the crawler's own rows do. */
+  axis?: 'recent' | 'backfill';
 }
 
 /**
@@ -98,6 +100,18 @@ function isNotTheJsonAskedFor(url: string, body: string): boolean {
   } catch {
     return true;
   }
+}
+
+/** A storefront `products.json` list serves no item past this one: page x limit above it answers 400. */
+const STOREFRONT_LIST_CAP = 25_000;
+
+/**
+ * Whether `page` of a storefront `products.json` list is past the platform's cap; `undefined` for any other list.
+ * Without a readable `limit` the cap cannot be placed, so the page is not past it.
+ */
+function pastStorefrontCap(url: string, page: number): boolean | undefined {
+  const { pathname, searchParams } = new URL(url);
+  return pathname.endsWith('/products.json') ? page * Number(searchParams.get('limit')) > STOREFRONT_LIST_CAP : undefined;
 }
 
 /**
@@ -590,8 +604,8 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         /**
          * The store answered, and not with a list page: one failure row naming who refused (refusalFacts; the
          * answer's own text never reaches it), and `failed`, so no caller reads the page as "nothing new" or as
-         * the end. Written here because only the engine saw the answer. The row is one per page, whichever phase
-         * asked, so repeats update it.
+         * the end. Written here because only the engine saw the answer. The target is the crawler's own for the
+         * same list, so a refusal, its repeats and the cooldown after it are one row.
          */
         const refused = (reason: string, reasonClass: FetchReasonClass): CatalogResult => {
           const facts = formatRefusal(refusalFactsOf({ ...(typeof answer === 'string' ? {} : answer), html: body }));
@@ -602,7 +616,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
           try {
             void Promise.resolve(report({
               site: siteId,
-              target: `fc:listing/${siteId}?page=${pageNo}`,
+              target: `fc:listing/${siteId}?${ask.axis !== undefined ? `axis=${ask.axis}&` : ''}page=${pageNo}`,
               kind: 'listing',
               origin: 'crawler',
               reasonClass,
@@ -645,17 +659,15 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         }
         const firstPage = pageNo === (byListing.pageStart ?? 1);
         if (upstream !== undefined && upstream >= 400) {
-          // Two answers past the first page END the list instead (the crawler confirms an end on a second run):
-          // a 404, and THE PAGE CAP, a 400 whose body the store's own parser accepts as its end.
-          const end = { status: 'ok' as const, siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0 };
-          if (upstream === 404 && !firstPage) {
-            // eslint-disable-next-line no-console
-            console.log(`[catalog] ${sanitizeForLog(host)} page ${pageNo} answered 404: past the last page, the list ends here`);
-            return end;
-          }
+          // THE PAGE CAP is the one refusal that ENDS a list (the crawler confirms an end on a second run): a 400
+          // past the cap the platform or the profile names. A list that names none leaves it to its own parser,
+          // which throws on a 400 that is not its cap. A 404 is a refusal like any other.
           if (upstream === 400 && !firstPage) {
-            const isPageCap = await Promise.resolve().then(() => ruleset.extractListing!(body, url)).then(() => true, () => false);
-            if (isPageCap) return { ...end, pageCap: true };
+            const atCap =
+              pastStorefrontCap(url, pageNo) ??
+              ((lastPage === undefined || pageNo > lastPage) &&
+                (await Promise.resolve().then(() => ruleset.extractListing!(body, url)).then(() => true, () => false)));
+            if (atCap) return { status: 'ok', siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0, pageCap: true };
           }
           return refused(`store answered ${upstream}`, listingReasonClass(upstream));
         }

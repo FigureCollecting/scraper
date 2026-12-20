@@ -20,7 +20,7 @@ const HOST = 'shop.example.test';
 const T0 = Date.parse('2026-12-20T12:00:00.000Z');
 const SECRET = 'planted-secret-value';
 
-type Answer = { status?: number; body: string; refusal?: object; mitigated?: string };
+type Answer = { status?: number; body: string; refusal?: object; mitigated?: string; retryAfter?: string };
 const products = (...ids: number[]): Answer => ({ status: 200, body: JSON.stringify({ products: ids.map(id => ({ id })) }) });
 const EMPTY = products();
 
@@ -123,7 +123,7 @@ describe('a refused listing is an error, never nothing new', () => {
     expect(await p.run()).toMatchObject({ errors: 1, pagesFetched: 0, recentNew: 0, exhausted: false });
     expect(extractListing).not.toHaveBeenCalled();
     expect(e.rows).toHaveLength(1);
-    expect(e.rows[0]).toMatchObject({ site: 'shop', kind: 'listing', origin: 'crawler', target: 'fc:listing/shop?page=1', reasonClass, httpStatus, transport: 'http', rulesetVersion: '1.2.3' });
+    expect(e.rows[0]).toMatchObject({ site: 'shop', kind: 'listing', origin: 'crawler', target: 'fc:listing/shop?axis=recent&page=1', reasonClass, httpStatus, transport: 'http', rulesetVersion: '1.2.3' });
     expect(e.rows[0].message).toMatch(new RegExp(`^${reason} \\(refusedBy=\\S+ .* kind=\\S+ len=\\S+\\)$`));
     expect(p.crawlerRows).toEqual([]); // one row, not two
   });
@@ -134,13 +134,23 @@ describe('a refused listing is an error, never nothing new', () => {
     await p.run();
     expect(await p.run()).toMatchObject({ skipped: 1, pagesFetched: 0 });
     expect(e.fetched).toEqual([1]);
+    expect(p.crawlerRows).toMatchObject([{ reasonClass: 'cooldown' }]);
+    expect(p.crawlerRows[0].target).toBe(e.rows[0].target); // the refusal and the stop after it are one row
+  });
+
+  it.each([['recent', 'axis=recent&page=3'], ['backfill', 'axis=backfill&page=3'], ['seed', 'page=3'], [undefined, 'page=3']])('the row names the phase that asked (%s)', async (axis, where) => {
+    const e = engine(() => ({ status: 403, body: 'no' }));
+    const call = request(e.app).get('/catalog?store=shop&page=3');
+    await (axis === undefined ? call : call.set('x-list-axis', axis));
+    expect(e.rows.map(r => r.target)).toEqual([`fc:listing/shop?${where}`]);
   });
 
   it('a refused backfill page is never an end of the catalogue', async () => {
     const e = engine(() => ({ status: 403, body: 'no' }));
     const p = await pass(e, knowing(1), { mode: 'backfill', phases: phasesForMode('backfill') });
-    await p.run();
     expect(await p.run()).toMatchObject({ errors: 1, exhausted: false });
+    expect(await p.run()).toMatchObject({ errors: 0, exhausted: false }); // it waits a day before it asks again
+    expect(e.fetched).toEqual([2]);
     expect((await p.ledger()).backfill.exhaustCandidateCursor).toBeUndefined();
   });
 
@@ -225,8 +235,37 @@ describe('an empty page 1', () => {
 });
 
 describe('the page-cap 400 past the last page', () => {
+  const listingAt = (urlTemplate: string, more: object = {}) => ({ ...JSON_STORE, retrieval: { ...JSON_STORE.retrieval, byListing: { urlTemplate, order: 'newest', ...more } } });
+  const CAP_400: Answer = { status: 400, body: '{"errors":"Page * Limit exceeds the 25000 limit."}' };
+  const answerTo = async (caps: any, page: number) => {
+    const e = engine(() => CAP_400, { caps });
+    const out: any = await e.catalog.catalog('shop', page);
+    return [out.status, e.rows.length];
+  };
+  const END = ['ok', 0];
+  const ERROR = ['failed', 1];
+
+  it.each<[string, number, unknown[]]>([
+    ['/products.json?limit=250&page={page}', 2, ERROR], ['/products.json?limit=250&page={page}', 100, ERROR], ['/products.json?limit=250&page={page}', 101, END],
+    ['/collections/all/products.json?limit=50&page={page}', 500, ERROR], ['/collections/all/products.json?limit=50&page={page}', 501, END],
+    ['/products.json?page={page}', 5000, ERROR], ['/products.json?limit=x&page={page}', 5000, ERROR],
+  ])('a storefront list %s answering 400 on page %d: page x limit must be above 25,000 to be the end', async (path, page, expected) => {
+    expect(await answerTo(listingAt(`https://${HOST}${path}`), page)).toEqual(expected);
+  });
+
+  it.each([[2, ERROR], [5000, ERROR], [5001, END]])('a list that declares 5,000 pages (pagemax, not limit) answering 400 on page %d', async (page, expected) => {
+    expect(await answerTo(listingAt(`https://${HOST}/api/items?pagemax=50&pagecnt={page}`, { pageStart: 1, maxPages: 5000 }), page as number)).toEqual(expected);
+  });
+
+  it('a list that declares no cap leaves it to its own parser', async () => {
+    expect(await answerTo(HTML_STORE, 7)).toEqual(END);
+    expect(await answerTo(HTML_STORE, 1)).toEqual(ERROR); // page 1 is never past a cap
+    extractListing.mockImplementation(() => { throw new Error('the page did not render'); });
+    expect(await answerTo(HTML_STORE, 7)).toEqual(ERROR);
+  });
+
   it('ends a backfill as before: a candidate, then the end on the next run', async () => {
-    const e = engine(page => (page < 3 ? products(page) : { status: 400, body: '{"errors":"page cap"}' }));
+    const e = engine(page => (page < 3 ? products(page) : CAP_400), { caps: listingAt(`https://${HOST}/products.json?limit=12500&page={page}`) });
     const p = await pass(e, knowing(50), { mode: 'backfill', phases: phasesForMode('backfill') });
     expect(await p.run()).toMatchObject({ errors: 0, exhausted: false, backfillPages: 2 });
     expect((await p.ledger()).backfill.exhaustCandidateCursor).toBe(3);
@@ -234,15 +273,8 @@ describe('the page-cap 400 past the last page', () => {
     expect(e.rows).toEqual([]);
   });
 
-  it('is no end when the store\'s own parser says the 400 is not its page cap', async () => {
-    extractListing.mockImplementation(() => { throw new Error('the page did not render'); });
-    const e = engine(() => ({ status: 400, body: 'something else' }), { caps: HTML_STORE });
-    expect(await e.catalog.catalog('shop', 7)).toMatchObject({ status: 'failed', reason: 'store answered 400', reported: true });
-    expect(e.rows).toMatchObject([{ httpStatus: 400, reasonClass: 'other' }]);
-  });
-
   it('in a recent read it is an error: no store caps its second page', async () => {
-    const e = engine(page => (page === 1 ? products(9) : { status: 400, body: '{}' }));
+    const e = engine(page => (page === 1 ? products(9) : { status: 400, body: '{}' }), { caps: HTML_STORE });
     const p = await pass(e, knowing(1));
     expect(await p.run()).toMatchObject({ errors: 1, pagesFetched: 1 });
     expect(p.crawlerRows).toMatchObject([{ kind: 'listing', httpStatus: 400, target: 'fc:listing/shop?axis=recent&page=2' }]);
@@ -254,46 +286,37 @@ describe('the page-cap 400 past the last page', () => {
   });
 });
 
-describe('a 404 past page 1', () => {
-  const backfill = { mode: 'backfill' as const, phases: phasesForMode('backfill') };
-
-  it.each([['JSON', JSON_STORE], ['HTML', HTML_STORE]])('ends a backfill as before (%s listing): a candidate, then the end on the next run, with one info line a read', async (_kind, caps) => {
-    const info = jest.spyOn(console, 'log');
-    const e = engine(page => (page < 3 ? products(page) : { status: 404, body: '<html><title>Not found</title></html>' }), { caps });
-    const p = await pass(e, knowing(50), backfill);
-    expect(await p.run()).toMatchObject({ errors: 0, exhausted: false, backfillPages: 2 });
-    expect((await p.ledger()).backfill.exhaustCandidateCursor).toBe(3);
-    const lines = info.mock.calls.map(c => String(c[0])).filter(l => l.startsWith('[catalog]'));
-    expect(lines).toEqual([`[catalog] ${HOST} page 3 answered 404: past the last page, the list ends here`]);
-    expect(await p.run()).toMatchObject({ errors: 0, exhausted: true });
-    expect([...e.rows, ...p.crawlerRows]).toEqual([]);
-  });
-
-  it('ends a recent read too, with no error', async () => {
-    const e = engine(page => (page === 1 ? products(9) : { status: 404, body: '' }));
-    const p = await pass(e, knowing(1));
-    expect(await p.run()).toMatchObject({ errors: 0, pagesFetched: 2, recentNew: 1 });
-    expect([...e.rows, ...p.crawlerRows]).toEqual([]);
-  });
-
-  it('counts from the store\'s own first page', async () => {
-    const caps = { ...JSON_STORE, retrieval: { ...JSON_STORE.retrieval, byListing: { ...JSON_STORE.retrieval.byListing, pageStart: 2 } } };
-    const e = engine(() => ({ status: 404, body: '{}' }), { caps });
-    expect(await e.catalog.catalog('shop', 2)).toMatchObject({ status: 'failed', reason: 'store answered 404' });
-    expect(await e.catalog.catalog('shop', 3)).toMatchObject({ status: 'ok', count: 0, hasMore: false });
-  });
+describe('a refused page past page 1 is never an end', () => {
+  /** Refusals as a store or its gate may dress them, under a status that could also mean "no such page". */
+  const DISGUISES: [string, Omit<Answer, 'status'>][] = [
+    ['a plain body', { body: '{}' }], ['an empty body', { body: '' }], ['an Access denied page', { body: '<html><h1>Access denied</h1></html>' }],
+    ['ACCESS RESTRICTED', { body: '<html><h1>ACCESS RESTRICTED</h1></html>' }], ['cf-mitigated', { body: '<html></html>', mitigated: 'challenge' }],
+    ['retry-after', { body: 'later', retryAfter: '600' }], ['a check', { body: CHECK_BUTTON }],
+    ['a translated check', { body: CHECK_BUTTON.replace('Verify your browser', 'Vérifiez votre navigateur').replace('Quick security check', 'Contrôle rapide') }],
+  ];
 
   it.each<[string, Answer]>([
-    ['401', { status: 401, body: 'no' }], ['403', { status: 403, body: 'no' }], ['410', { status: 410, body: 'no' }], ['429', { status: 429, body: 'no' }],
-    ['500', { status: 500, body: 'no' }], ['503', { status: 503, body: 'no' }],
-    ['a check with 200', { status: 200, body: CHECK_BUTTON }], ['a check with 404', { status: 404, body: CHECK_BUTTON }],
-  ])('%s there is still an error, and two runs never mark the store finished', async (_name, answer) => {
+    ...[401, 403, 410, 429, 500, 503].map((status): [string, Answer] => [String(status), { status, body: 'no' }]),
+    ...[400, 404].flatMap(status => DISGUISES.map(([name, answer]): [string, Answer] => [`${status} with ${name}`, { status, ...answer }])),
+    ['a check with 200', { status: 200, body: CHECK_BUTTON }],
+  ])('%s: an error with one row, the cursor is kept, and the next run waits', async (_name, answer) => {
     const e = engine(page => (page < 3 ? products(page) : answer));
-    const p = await pass(e, knowing(50), backfill);
+    const p = await pass(e, knowing(50), { mode: 'backfill', phases: phasesForMode('backfill') });
     expect(await p.run()).toMatchObject({ errors: 1, exhausted: false });
-    expect(await p.run()).toMatchObject({ exhausted: false });
-    expect((await p.ledger()).backfill).toMatchObject({ cursor: 3 });
-    expect((await p.ledger()).backfill.exhaustCandidateCursor).toBeUndefined();
+    expect(await p.run()).toMatchObject({ errors: 0, exhausted: false });
+    expect(e.fetched).toEqual([2, 3]);
+    expect(e.rows).toMatchObject([{ kind: 'listing', target: 'fc:listing/shop?axis=backfill&page=3', httpStatus: answer.status }]);
+    const { backfill } = await p.ledger();
+    expect(backfill).toMatchObject({ cursor: 3, refused: { page: 3, failures: 1 } });
+    expect(backfill).not.toHaveProperty('exhaustCandidateCursor');
+  });
+
+  it('so is a 404 on page 2 of a one-page shop: one row of class other, and page 1 is read as before', async () => {
+    const e = engine(page => (page === 1 ? products(1) : { status: 404, body: '' }), { caps: HTML_STORE });
+    const p = await pass(e, knowing(1), { mode: 'both', phases: phasesForMode('both') });
+    for (let i = 0; i < 4; i++) await p.run();
+    expect(e.fetched).toEqual([1, 2, 1, 1, 1]);
+    expect(e.rows).toMatchObject([{ reasonClass: 'other', httpStatus: 404, target: 'fc:listing/shop?axis=backfill&page=2' }]);
   });
 });
 
