@@ -60,10 +60,14 @@ describe('refusalFactsOf — one case per kind of refusal (acceptance 1)', () =>
     expect(facts.cfRay).toBe(true);
   });
 
-  it('a Cloudflare 403 whose body is NOT an interstitial still reads cloudflare off the server header', () => {
-    const facts = refusalFactsOf({ html: '', refusal: refusalHeadersOf(bag({ server: 'cloudflare' })) });
-    expect(facts.refusedBy).toBe('cloudflare');
+  it('server: cloudflare with no proof (no cf-mitigated, no Cloudflare body) is behind-cloudflare, never cloudflare: CF rewrites server on every proxied answer', () => {
+    const facts = refusalFactsOf({ html: '', refusal: refusalHeadersOf(bag({ server: 'cloudflare', 'cf-ray': 'x-ORD' })) });
+    expect(facts.refusedBy).toBe('behind-cloudflare');
     expect(facts.kind).toBe('empty');
+    expect(facts.server).toBe('cloudflare');
+    expect(facts.cfRay).toBe(true);
+    const originPage = refusalFactsOf({ html: '<html><body>Under maintenance</body></html>', refusal: { server: 'cloudflare', cfRay: true } });
+    expect(originPage.refusedBy).toBe('behind-cloudflare');
   });
 
   it('a Shopify-style 403 (x-shopify-* / x-sorting-hat-* present, html body) → refusedBy=shopify, header NAMES only', () => {
@@ -101,10 +105,53 @@ describe('refusalFactsOf — one case per kind of refusal (acceptance 1)', () =>
     expect(facts.refusedBy).toBe('unknown');
   });
 
-  it('the store\'s own server (a non-Cloudflare server header, no vendor headers) → refusedBy=store', () => {
-    const facts = refusalFactsOf({ html: '<html><body>Forbidden</body></html>', refusal: refusalHeadersOf(bag({ server: 'nginx/1.25.3' })) });
-    expect(facts.refusedBy).toBe('store');
+  it('any other server value (origin or another CDN edge) is unknown, not store: store is kept for the access-restricted page only', () => {
+    for (const server of ['nginx/1.25.3', 'AkamaiGHost', 'CloudFront']) {
+      const facts = refusalFactsOf({ html: '<html><body>Forbidden</body></html>', refusal: refusalHeadersOf(bag({ server })) });
+      expect(facts.refusedBy).toBe('unknown');
+      expect(facts.kind).toBe('html-other');
+    }
+  });
+
+  it('a page that merely MENTIONS Shopify is not a Shopify page', () => {
+    const facts = refusalFactsOf({ html: '<html><body>We moved off Shopify last year.</body></html>', refusal: { server: 'nginx' } });
     expect(facts.kind).toBe('html-other');
+    expect(facts.refusedBy).toBe('unknown');
+  });
+
+  it.each([
+    ['<html><link href="https://cdn.shopify.com/s/x.css"></html>'],
+    ['<html><a href="https://shop.myshopify.com/">x</a></html>'],
+    ['<html><script>Shopify.theme = {"name":"x"};</script></html>'],
+  ])('a Shopify-specific marker makes shopify-denied: %p', (body) => {
+    expect(bodyKindOf(body)).toBe('shopify-denied');
+  });
+});
+
+describe('refusalFactsOf never throws (S2)', () => {
+  it('a refusal object whose getters throw yields the facts without header evidence', () => {
+    const trap = () => { throw new Error('boom'); };
+    const hostile = new Proxy({}, { get: trap, ownKeys: trap, getOwnPropertyDescriptor: trap, has: trap });
+    const getterBomb = Object.defineProperty({}, 'server', { get: trap, enumerable: true });
+    for (const refusal of [hostile, getterBomb]) {
+      expect(() => refusalFactsOf({ html: '', refusal })).not.toThrow();
+      expect(refusalFactsOf({ html: '', refusal })).toEqual({ refusedBy: 'unknown', cfRay: false, vendorHeaders: [], kind: 'empty', len: '0' });
+    }
+  });
+
+  it('a hostile html / mitigated value yields the fixed fallback facts', () => {
+    const trap = () => { throw new Error('boom'); };
+    const bomb = { toString: trap, valueOf: trap };
+    expect(() => refusalFactsOf({ html: bomb, mitigated: bomb, retryAfter: bomb })).not.toThrow();
+  });
+});
+
+describe('the body kind reads only the first 64 KB (D08)', () => {
+  it('a marker past 64 KB is not seen; the same marker inside it is', () => {
+    const pad = 'a'.repeat(64 * 1024);
+    expect(bodyKindOf(`<html>${pad}ACCESS RESTRICTED</html>`)).toBe('html-other');
+    expect(bodyKindOf(`<html>ACCESS RESTRICTED${pad}</html>`)).toBe('access-restricted');
+    expect(bodyKindOf(`<html>${pad}<title>Just a moment...</title></html>`)).toBe('html-other');
   });
 });
 
@@ -116,8 +163,10 @@ describe('refusedByOf — the one rule, in order', () => {
     ['a Cloudflare block body', { ...base, kind: 'cloudflare-block' as const, vendorHeaders: ['x-shopify-stage'] }, 'cloudflare'],
     ['a Shopify body', { ...base, kind: 'shopify-denied' as const, server: 'cloudflare' }, 'shopify'],
     ['Shopify headers behind a cloudflare server', { ...base, vendorHeaders: ['x-sorting-hat-shopid'], server: 'cloudflare' }, 'shopify'],
-    ['a cloudflare server alone', { ...base, server: 'Cloudflare' }, 'cloudflare'],
-    ['any other server', { ...base, server: 'Apache' }, 'store'],
+    ['a cloudflare server alone', { ...base, server: 'Cloudflare' }, 'behind-cloudflare'],
+    ['a cloudflare server with cf-ray but no proof', { ...base, server: 'cloudflare', cfRay: true }, 'behind-cloudflare'],
+    ['any other server', { ...base, server: 'Apache' }, 'unknown'],
+    ['the access-restricted page', { ...base, kind: 'access-restricted' as const, server: 'cloudflare', vendorHeaders: ['x-shopify-stage'] }, 'store'],
     ['nothing at all', base, 'unknown'],
   ])('%s', (_label, facts, expected) => {
     expect(refusedByOf(facts)).toBe(expected);
@@ -210,13 +259,13 @@ describe('refusalLogLine — one structured line', () => {
       url: 'https://store.example.test/products/a.js',
       transport: 'impersonate',
       status: 403,
-      refusedBy: 'cloudflare',
+      refusedBy: 'behind-cloudflare',
       server: 'cloudflare',
       cfRay: false,
       vendorHeaders: [],
       kind: 'empty',
       len: '0',
-      facts: 'refusedBy=cloudflare server=cloudflare cfMitigated=- retryAfter=- cfRay=no ctype=- vendor=- kind=empty len=0',
+      facts: 'refusedBy=behind-cloudflare server=cloudflare cfMitigated=- retryAfter=- cfRay=no ctype=- vendor=- kind=empty len=0',
     });
   });
 

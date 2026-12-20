@@ -137,7 +137,8 @@ export class RecordFetchStatusError extends Error {
     this.deniedOrGone = deniedOrGone;
     this.declaredGone = declaredGone;
     this.deniedOrGoneSite = args.deniedOrGoneSite;
-    this.refusal = redirectedHome || deniedOrGone ? undefined : args.refusal;
+    // The gate alone decides which failures are refusals (evaluateRecordFetch); this only carries it.
+    this.refusal = args.refusal;
   }
 }
 

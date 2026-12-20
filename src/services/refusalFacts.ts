@@ -43,7 +43,7 @@ export type BodyKind =
   | 'other';
 
 /** Who refused the fetch. */
-export type RefusedBy = 'cloudflare' | 'shopify' | 'store' | 'unknown';
+export type RefusedBy = 'cloudflare' | 'behind-cloudflare' | 'shopify' | 'store' | 'unknown';
 
 /** Everything recorded about one refusal. */
 export interface RefusalFacts {
@@ -76,8 +76,11 @@ const MAX_SCAN = 1024;
 const BODY_HEAD = 64 * 1024;
 
 const VENDOR_NAME = /^x-(?:shopify|sorting-hat)-[a-z0-9-]{1,40}$/;
-/** Marks a Shopify-rendered page (its CDN, the myshopify domain, the theme globals). */
-const SHOPIFY_MARKER = /shopify/i;
+/**
+ * Marks a Shopify-RENDERED page: its CDN, the myshopify domain, the theme global. A page that only
+ * mentions the word Shopify is not one.
+ */
+const SHOPIFY_MARKER = /cdn\.shopify\.com|\.myshopify\.com|Shopify\.theme\b/i;
 /**
  * A store's own content-protection block page: the banner text and the two script names of the
  * client-side devtools blocker seen on a store on 2026-08-13. In a REFUSAL body it means that
@@ -211,22 +214,22 @@ export function lengthBucket(length: number): string {
 }
 
 /**
- * THE RULE, in one place, first match wins:
- *   1. `cf-mitigated` present: Cloudflare marked the answer as its own.
- *   2. a Cloudflare challenge or block body.
- *   3. a Shopify body, or any `x-shopify-*` / `x-sorting-hat-*` header: Shopify's platform answered
- *      (Shopify storefronts also send `server: cloudflare`, so this comes before rule 4).
- *   4. `server: cloudflare` and nothing else: Cloudflare's edge answered.
- *   5. any other `server`: the store's own server answered.
- *   6. otherwise unknown.
+ * THE RULE, in one place, first match wins. `cloudflare` is said only on PROOF that Cloudflare made
+ * the answer: Cloudflare rewrites `server: cloudflare` on every response it proxies, origin answers
+ * included, so that header alone proves only that the answer passed through it.
+ *   1. `cf-mitigated` present: Cloudflare marked the answer as its own → cloudflare.
+ *   2. a Cloudflare challenge or block body → cloudflare.
+ *   3. the store's own content-protection page (access-restricted) → store.
+ *   4. a Shopify page, or any `x-shopify-*` / `x-sorting-hat-*` header → shopify.
+ *   5. `server: cloudflare` and no proof → behind-cloudflare (someone behind Cloudflare refused).
+ *   6. otherwise (any other server, origin or another CDN edge, or none) → unknown.
  */
 export function refusedByOf(facts: Omit<RefusalFacts, 'refusedBy'>): RefusedBy {
   if (facts.cfMitigated !== undefined) return 'cloudflare';
   if (facts.kind === 'cloudflare-challenge' || facts.kind === 'cloudflare-block') return 'cloudflare';
   if (facts.kind === 'access-restricted') return 'store';
   if (facts.kind === 'shopify-denied' || facts.vendorHeaders.length > 0) return 'shopify';
-  if (facts.server !== undefined && facts.server.toLowerCase().startsWith('cloudflare')) return 'cloudflare';
-  if (facts.server !== undefined) return 'store';
+  if (facts.server !== undefined && facts.server.toLowerCase().startsWith('cloudflare')) return 'behind-cloudflare';
   return 'unknown';
 }
 
@@ -257,7 +260,14 @@ function checkedHeaders(refusal: unknown): RefusalHeaders {
 
 /** The facts of one refusal, from a fetch result's body, block signals and header facts. */
 export function refusalFactsOf(input: RefusalInput): RefusalFacts {
-  const headers = checkedHeaders(input.refusal);
+  // Never throws: the caller is building a typed error, and a throw here would REPLACE that error
+  // (and its routing). Header facts that cannot be read are simply absent.
+  let headers: RefusalHeaders;
+  try {
+    headers = checkedHeaders(input.refusal);
+  } catch {
+    headers = {};
+  }
   const mitigated = stringOrUndefined(input.mitigated);
   const retryAfter = stringOrUndefined(input.retryAfter);
   const facts: Omit<RefusalFacts, 'refusedBy'> = {

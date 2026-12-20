@@ -371,6 +371,41 @@ describe('evaluateRecordFetch — refusal facts on a denied or throttled fetch',
     }
   });
 
+  it('a hostile refusal object never replaces the typed error (S2)', () => {
+    const trap = () => { throw new Error('boom'); };
+    const refusal = new Proxy({}, { get: trap, ownKeys: trap, getOwnPropertyDescriptor: trap, has: trap });
+    const failure = evaluateRecordFetch(SHOP, { status: 403, html: '', refusal: refusal as never }, 'impersonate');
+    expect(failure).toBeInstanceOf(RecordFetchStatusError);
+    expect(failure!.status).toBe(403);
+    expect(failure!.message).toContain('answered HTTP 403 (refusedBy=unknown ');
+  });
+
+  it('the gate alone decides: a declared gone page carries no refusal even when the constructor is handed one (D06)', () => {
+    const facts = refusalFactsOf({ html: '' });
+    const direct = new RecordFetchStatusError({ url: SHOP, transport: 'http', status: 403, declaredGone: true, refusal: facts });
+    expect(direct.message).not.toContain('refusedBy');
+    const viaGate = evaluateRecordFetch(SHOP, { status: 403, html: '<title>Gone</title>', refusal: shopifyRefusal }, 'http', { statuses: [403], titleIncludes: 'Gone' })!;
+    expect(viaGate.declaredGone).toBe(true);
+    expect(viaGate.refusal).toBeUndefined();
+  });
+
+  it('the message-only ledger path reads the message WITHOUT the facts (S3): a status-less refusal classifies as before', () => {
+    const cases: Array<[number, Record<string, unknown>]> = [
+      [403, { mitigated: 'challenge', refusal: { server: 'cloudflare' } }],
+      [401, { mitigated: 'challenge', refusal: { server: 'cloudflare' } }],
+      [503, { html: '<title>Just a moment...</title>', refusal: { server: 'cloudflare' } }],
+      [429, { refusal: { server: 'cloudflare' }, retryAfter: '30' }],
+    ];
+    for (const [status, meta] of cases) {
+      const withFacts = evaluateRecordFetch(SHOP, { status, html: '', ...meta }, 'http')!;
+      expect(withFacts.message).toMatch(/cloudflare/);
+      const bare = new RecordFetchStatusError({ url: SHOP, transport: 'http', status });
+      expect(classifyFetchFailure({ error: withFacts })).toEqual(classifyFetchFailure({ error: bare }));
+      expect(classifyFetchFailure({ error: withFacts, errorType: 'rate_limited' })).toEqual(classifyFetchFailure({ error: bare, errorType: 'rate_limited' }));
+    }
+    expect(classifyFetchFailure({ error: evaluateRecordFetch(SHOP, { status: 403, html: '', mitigated: 'challenge' }, 'http')! }).reasonClass).toBe('http_403');
+  });
+
   it('a planted secret in the body never reaches the message (acceptance 4)', () => {
     const failure = evaluateRecordFetch(SHOP, { status: 403, html: '<html>session=sk_live_PLANTED_9f8e</html>', refusal: shopifyRefusal }, 'http')!;
     expect(failure.message).not.toContain('PLANTED');

@@ -347,9 +347,19 @@ describe('ScrapeQueue × record-fetch status gate', () => {
 
       expect(http.mock.calls.length).toBeGreaterThan(1);
       expect(reports[0]).toMatchObject({ reasonClass: 'http_429', httpStatus: 429 });
-      expect(reports[0].message).toContain('answered HTTP 429 (refusedBy=cloudflare server=cloudflare cfMitigated=- retryAfter=30 ');
+      expect(reports[0].message).toContain('answered HTTP 429 (refusedBy=behind-cloudflare server=cloudflare cfMitigated=- retryAfter=30 ');
       expect(rateLimited).toHaveBeenCalled();
       for (const call of rateLimited.mock.calls) expect(call[2]).toBe(false); // as before: the message named no Cloudflare
+    });
+
+    it('a 403 carrying the ruleset-declared gone page writes no [REFUSAL] line (D06)', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      await runItem(
+        { body: GONE_HTML, status: 403, finalUrl: ITEM_URL, refusal: { server: 'cloudflare' } },
+        { ruleset: { gonePage: { statuses: [403], titleIncludes: 'Error Page | EXAMPLE STORE' } } },
+      );
+      expect(reports[0].message).toContain("declared gone page");
+      expect(refusalLines(warn)).toHaveLength(0);
     });
 
     it('a 404 is not a refusal: no [REFUSAL] line, message unchanged', async () => {
