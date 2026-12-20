@@ -167,6 +167,9 @@ describe('refusedByOf — the one rule, in order', () => {
     ['a cloudflare server with cf-ray but no proof', { ...base, server: 'cloudflare', cfRay: true }, 'behind-cloudflare'],
     ['any other server', { ...base, server: 'Apache' }, 'unknown'],
     ['the access-restricted page', { ...base, kind: 'access-restricted' as const, server: 'cloudflare', vendorHeaders: ['x-shopify-stage'] }, 'store'],
+    ['the storefront theme with Shopify headers', { ...base, kind: 'storefront-theme' as const, server: 'cloudflare', vendorHeaders: ['x-shopify-stage'] }, 'shopify'],
+    ['the storefront theme behind Cloudflare', { ...base, kind: 'storefront-theme' as const, server: 'cloudflare' }, 'behind-cloudflare'],
+    ['the storefront theme alone', { ...base, kind: 'storefront-theme' as const }, 'unknown'],
     ['nothing at all', base, 'unknown'],
   ])('%s', (_label, facts, expected) => {
     expect(refusedByOf(facts)).toBe(expected);
@@ -411,12 +414,28 @@ describe('access-restricted: the store\'s own content-protection page', () => {
     expect(facts.refusedBy).toBe('store');
   });
 
+  it('the banner text alone is enough', () => {
+    expect(bodyKindOf('<html><body>ACCESS RESTRICTED</body></html>')).toBe('access-restricted');
+  });
+
   it.each([
-    ['<html><body>ACCESS RESTRICTED</body></html>'],
     ['<html><script>reportDetection()</script></html>'],
     ['<html><script>renderBlockPage()</script></html>'],
-  ])('any one marker is enough: %p', (body) => {
-    expect(bodyKindOf(body)).toBe('access-restricted');
+    ['<html><link href="https://cdn.shopify.com/t.css"><script>function reportDetection(){} function renderBlockPage(){}</script><h1>Forbidden</h1></html>'],
+  ])('the script names WITHOUT the banner are only the storefront theme (loaded on every page): %p', (body) => {
+    expect(bodyKindOf(body)).toBe('storefront-theme');
+  });
+
+  it('a theme-rendered 403 is never called store: the other facts decide who refused', () => {
+    const THEME_403 = '<html><script>function renderBlockPage(){}</script><h1>Forbidden</h1></html>';
+    expect(refusalFactsOf({ html: THEME_403, refusal: { server: 'cloudflare', vendorHeaders: ['x-sorting-hat-shopid'] } }).refusedBy).toBe('shopify');
+    expect(refusalFactsOf({ html: THEME_403, refusal: { server: 'cloudflare' } }).refusedBy).toBe('behind-cloudflare');
+    expect(refusalFactsOf({ html: THEME_403 }).refusedBy).toBe('unknown');
+    expect(refusalFactsOf({ html: THEME_403, mitigated: 'challenge' }).refusedBy).toBe('cloudflare');
+  });
+
+  it('script names in prose case do not count (they are code identifiers)', () => {
+    expect(bodyKindOf('<html><body>renderblockpage</body></html>')).toBe('html-other');
   });
 
   it('the marker text is case-sensitive ("access restricted" in prose is just html)', () => {

@@ -36,6 +36,7 @@ export type BodyKind =
   | 'cloudflare-challenge'
   | 'cloudflare-block'
   | 'access-restricted'
+  | 'storefront-theme'
   | 'shopify-denied'
   | 'html-other'
   | 'json'
@@ -82,11 +83,16 @@ const VENDOR_NAME = /^x-(?:shopify|sorting-hat)-[a-z0-9-]{1,40}$/;
  */
 const SHOPIFY_MARKER = /cdn\.shopify\.com|\.myshopify\.com|Shopify\.theme\b/i;
 /**
- * A store's own content-protection block page: the banner text and the two script names of the
- * client-side devtools blocker seen on a store on 2026-08-13. In a REFUSAL body it means that
- * protection answered from the server. Case-sensitive: the banner is upper case, the names are code.
+ * A store's own content-protection block page: its banner text, from the client-side devtools
+ * blocker seen on a store on 2026-08-13. In a REFUSAL body it means that protection answered from
+ * the server. Case-sensitive: the banner is upper case.
  */
-const ACCESS_RESTRICTED_MARKERS: readonly string[] = ['ACCESS RESTRICTED', 'reportDetection', 'renderBlockPage'];
+const ACCESS_RESTRICTED_BANNER = 'ACCESS RESTRICTED';
+/**
+ * The same blocker's script names. The storefront theme loads them on EVERY page, so without the
+ * banner they only say the theme rendered the page: kind `storefront-theme`, never proof of who refused.
+ */
+const STOREFRONT_THEME_MARKERS: readonly string[] = ['reportDetection', 'renderBlockPage'];
 
 /** Longest delta-seconds retry-after kept as a number (about 11 days). */
 const MAX_RETRY_AFTER_DIGITS = 6;
@@ -197,7 +203,8 @@ export function bodyKindOf(body: unknown): BodyKind {
   if (trimmed === '') return 'empty';
   if (isCloudflareChallenge(head)) return isCloudflareBlockPage(head) ? 'cloudflare-block' : 'cloudflare-challenge';
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
-  if (ACCESS_RESTRICTED_MARKERS.some(marker => head.includes(marker))) return 'access-restricted';
+  if (head.includes(ACCESS_RESTRICTED_BANNER)) return 'access-restricted';
+  if (STOREFRONT_THEME_MARKERS.some(marker => head.includes(marker))) return 'storefront-theme';
   if (trimmed.startsWith('<')) return SHOPIFY_MARKER.test(head) ? 'shopify-denied' : 'html-other';
   return 'other';
 }
@@ -223,6 +230,7 @@ export function lengthBucket(length: number): string {
  *   4. a Shopify page, or any `x-shopify-*` / `x-sorting-hat-*` header → shopify.
  *   5. `server: cloudflare` and no proof → behind-cloudflare (someone behind Cloudflare refused).
  *   6. otherwise (any other server, origin or another CDN edge, or none) → unknown.
+ * A `storefront-theme` body has no rule of its own: the headers decide (rules 4-6), never "store".
  */
 export function refusedByOf(facts: Omit<RefusalFacts, 'refusedBy'>): RefusedBy {
   if (facts.cfMitigated !== undefined) return 'cloudflare';
