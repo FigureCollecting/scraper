@@ -97,6 +97,15 @@ export interface RawCapture {
    * headers (UA, cookies, a store's declared decoration) are never part of it.
    */
   requestHeadersSha256?: string;
+  /** Set only for a kept store list page (listKeep): what finds it among the bucket's other API bodies. */
+  listing?: { store: string; page: number; items: number; end: boolean };
+}
+
+/** An object that is at rest in the store. */
+export interface StoredObject {
+  storageKey: string;
+  /** It was there before this capture. */
+  alreadyStored: boolean;
 }
 
 export interface RawCaptureInput {
@@ -175,6 +184,12 @@ export interface CaptureAdmission {
  */
 export interface CaptureSink {
   capture(c: RawCapture): Promise<void | CaptureAdmission>;
+  /**
+   * Store a PAGE capture and answer once it is at rest; undefined when it is not (no room, a failed or timed-out
+   * upload, pages switched off, an asset). Same queue and bounds as `capture`. Optional: a sink without a store
+   * has no such answer. Not for a fetch path, which must not wait on the store.
+   */
+  persist?(c: RawCapture): Promise<StoredObject | undefined>;
   /**
    * Wait for everything already accepted to reach the store. Optional, because a
    * sink that writes synchronously has nothing to drain — but a QUEUEING sink does,

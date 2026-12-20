@@ -110,7 +110,7 @@ import { gzip } from 'node:zlib';
 import { promisify } from 'node:util';
 import { ROOT_CONTEXT, context } from '@opentelemetry/api';
 import { currentRunId, currentTraceparent, withTraceparent } from '@figurecollecting/fc-shared/server/job';
-import type { CaptureAdmission, CaptureSink, RawCapture } from './captureSink.js';
+import type { CaptureAdmission, CaptureSink, RawCapture, StoredObject } from './captureSink.js';
 import { CAPTURE_ADMITTED } from './captureSink.js';
 import type { ReportStoredCapture, StoredCaptureReport } from './captureReporter.js';
 import { sanitizeForLog } from '../utils/security.js';
@@ -803,20 +803,38 @@ export class ObjectStoreCaptureSink implements CaptureSink {
       this.skippedDisabled += 1;
       return CAPTURE_ADMITTED; // a DECISION, not a refusal — re-offering changes nothing
     }
-    return this.enqueue(() => this.storePage(c), byteLengthOf(c.bytes), 'page');
+    return this.enqueue(async () => { await this.storePage(c); }, byteLengthOf(c.bytes), 'page');
   }
 
-  /** The page/api lanes' store round trip, on a worker. Swallows-but-counts. */
-  private async storePage(c: RawCapture): Promise<void> {
+  /** Store a page capture and answer once it is at rest, undefined when it is not. Never rejects. */
+  persist(c: RawCapture): Promise<StoredObject | undefined> {
+    return new Promise(resolve => {
+      if (c.lane === 'asset') return resolve(undefined);
+      if (!this.pagesEnabled) {
+        this.skippedDisabled += 1;
+        return resolve(undefined);
+      }
+      const { admitted } = this.enqueue(async () => resolve(await this.storePage(c, true)), byteLengthOf(c.bytes), 'page');
+      if (!admitted) resolve(undefined);
+    });
+  }
+
+  /**
+   * The page/api lanes' store round trip, on a worker. Swallows-but-counts. `awaitTwin` is for a caller that
+   * reports what it stored: it waits for the upload already running for the same bytes instead of guessing.
+   */
+  private async storePage(c: RawCapture, awaitTwin = false): Promise<StoredObject | undefined> {
     try {
       const key = this.objectKey(c);
 
       // A sibling op already owns this address. Its bytes are ours by definition —
       // the key IS the content hash — so this capture is a dedup, not a second write.
-      // Page captures do not report, so the loser simply counts and returns.
-      if (this.inFlightKeys.has(key)) {
+      // An ordinary page capture does not report, so the loser simply counts and returns.
+      const twin = this.inFlightKeys.get(key);
+      if (twin) {
         this.deduped += 1;
-        return;
+        if (!awaitTwin) return undefined;
+        return await twin.done.then(() => ({ storageKey: key, alreadyStored: true }), () => undefined);
       }
       // ONE budget across both round trips (see withTimeout): what the operator sets
       // is what the capture may spend, rather than what EACH half may spend.
@@ -847,6 +865,7 @@ export class ObjectStoreCaptureSink implements CaptureSink {
         const outcome = await op;
         if (outcome === 'deduped') this.deduped += 1;
         else this.stored += 1;
+        return { storageKey: key, alreadyStored: outcome === 'deduped' };
       } finally {
         this.inFlightKeys.delete(key);
       }
@@ -861,6 +880,7 @@ export class ObjectStoreCaptureSink implements CaptureSink {
           err instanceof Error ? err.message : String(err)
         }`,
       );
+      return undefined;
     }
   }
 
@@ -1294,6 +1314,12 @@ export class ObjectStoreCaptureSink implements CaptureSink {
       if (c.requestBodySha256) md['request-body-sha256'] = c.requestBodySha256;
     }
     if (c.requestHeadersSha256) md['request-headers-sha256'] = c.requestHeadersSha256;
+    if (c.listing) {
+      md['listing-store'] = headerSafe(c.listing.store);
+      md['listing-page'] = String(c.listing.page);
+      md['listing-items'] = String(c.listing.items);
+      if (c.listing.end) md['listing-end'] = 'true';
+    }
     return budgetMetadata(md);
   }
 
