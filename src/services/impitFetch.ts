@@ -8,7 +8,7 @@
  */
 import type { FetchBodyDetail, FetchRequest } from './engineServices/capturingFetch.js';
 import { CookieJar } from 'tough-cookie';
-import { isCloudflareChallenge, isCloudflarePlainTextBlock } from './engineServices/challengeDetect.js';
+import { isBrowserCheck, isCloudflareChallenge, isCloudflarePlainTextBlock } from './engineServices/challengeDetect.js';
 import { processHostClockPacer, type HostClockPacer } from './hostClockSend.js';
 import { getCfCookieStore, type CfCookieSource } from './cookieJar.js';
 import { normalizeHost } from './challengeCooldown.js';
@@ -181,7 +181,8 @@ function looksLikeChallenge(body: string): boolean {
   // CF's plain-text block (`error code: 1020`) is a firewall rule, not a stale clearance: a re-prime
   // cannot clear it and would cost the store two more requests, so it never triggers one (as before
   // the shared detector learned to flag it).
-  if (isCloudflarePlainTextBlock(body)) return false;
+  // Nor does a browser check: it stops the host (decidePause), and asking again is what it must not do.
+  if (isCloudflarePlainTextBlock(body) || isBrowserCheck(body)) return false;
   return isCloudflareChallenge(body) || body.includes('Just a moment') || body.includes('cf-mitigated');
 }
 

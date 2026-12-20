@@ -107,6 +107,67 @@ export function isCloudflareBlockPage(html: string): boolean {
   return BLOCK_TITLE.test(html) || html.includes(BLOCK_MARKER) || isCloudflarePlainTextBlock(html);
 }
 
+/** Only the head of a page is read for a browser check: its title and markers sit in the first few KB. */
+const CHECK_HEAD = 64 * 1024;
+/** The document title, or the first h1, of the storefront platform's own browser-check pages (lower case). */
+const CHECK_TITLES: readonly (string | undefined)[] = ['verify your browser', 'browser verification'];
+const CHECK_H1S: readonly (string | undefined)[] = ['quick security check', 'verifying your browser'];
+/** What those pages are built from: the human-signals library, the Turnstile script, or the script pair below. */
+const CHECK_LIBRARY = /id=["']human-signals-library["']|challenges\.cloudflare\.com\/turnstile/i;
+const CHECK_DATA = /id=["']challenge-data["']/i;
+const CHECK_WORKER = /id=["']challenge-worker["']/i;
+/** The same check as Cloudflare serves it under the platform's template; it also carries `_cf_chl_opt`. */
+const CHECK_CF_TITLE = 'verifying your connection...';
+
+/** Elements whose content is not the document's own text: a title in an svg or a script names nothing. */
+const NOT_DOCUMENT_TEXT: readonly string[] = ['script', 'style', 'svg', 'template', 'noscript', 'textarea', 'iframe'];
+
+/**
+ * The document's own first title and first h1: lower case, whitespace collapsed. One pass over the text, with
+ * every search going forward, so a hostile page costs no more than its length.
+ */
+function ownHeadings(head: string): { title?: string; h1?: string } {
+  const text = head.toLowerCase();
+  const found: { title?: string; h1?: string } = {};
+  let at = text.indexOf('<');
+  while (at !== -1 && (found.title === undefined || found.h1 === undefined)) {
+    let end = at + 1;
+    const name = /^<([a-z][a-z0-9]*)/.exec(text.slice(at, at + 12))?.[1];
+    if (text.startsWith('<!--', at)) {
+      end = text.indexOf('-->', at + 4);
+    } else if (name !== undefined && NOT_DOCUMENT_TEXT.includes(name)) {
+      end = text.indexOf(`</${name}`, at);
+    } else if (name === 'title' || name === 'h1') {
+      const open = text.indexOf('>', at);
+      end = open === -1 ? -1 : text.indexOf(`</${name}`, open);
+      if (end !== -1) found[name] ??= text.slice(open + 1, end).replace(/\s+/g, ' ').trim();
+    }
+    if (end === -1) break; // never closed: nothing after it is the document's own
+    at = text.indexOf('<', end + 1);
+  }
+  return found;
+}
+
+/**
+ * Whether `html` is the storefront platform's browser check ("Verify your browser", "confirm you're human"),
+ * served in place of any page of any of its stores, with a 403 or a 200. It needs the page's own WORDING and a
+ * STRUCTURAL marker: a storefront loads some of the same scripts, and a product's text may hold the words. A body
+ * that is not a markup document (a product's JSON) is never one.
+ */
+export function isBrowserCheck(html: string): boolean {
+  if (typeof html !== 'string') return false;
+  const head = html.slice(0, CHECK_HEAD);
+  if (!head.trimStart().startsWith('<')) return false;
+  const { title, h1 } = ownHeadings(head);
+  if (title === CHECK_CF_TITLE) return head.includes('_cf_chl_opt');
+  return (CHECK_TITLES.includes(title) || CHECK_H1S.includes(h1)) && (CHECK_LIBRARY.test(head) || (CHECK_DATA.test(head) && CHECK_WORKER.test(head)));
+}
+
+/** Whether `html` is any page a store's gate serves instead of the real one: Cloudflare's, or a browser check. */
+export function isChallengePage(html: string): boolean {
+  return isCloudflareChallenge(html) || isBrowserCheck(html);
+}
+
 /**
  * Whether `html` is a Cloudflare interstitial — a managed-JS / IUAM challenge OR a block / rate-limit
  * error page — rather than real content. Conservative: true only when a challenge-specific token is

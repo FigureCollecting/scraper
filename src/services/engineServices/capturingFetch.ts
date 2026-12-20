@@ -40,7 +40,7 @@ import type { CaptureSink } from '../captureSink.js';
 import { buildRawCapture } from '../captureSink.js';
 import { sanitizeForLog } from '../../utils/security.js';
 import { resolvePrime } from '../sessionPrime.js';
-import { isCloudflareChallenge } from './challengeDetect.js';
+import { isBrowserCheck, isChallengePage } from './challengeDetect.js';
 import { getCfCookieStore, type CfCookieSource } from '../cookieJar.js';
 import type { BlockSignals } from '../blockSignals.js';
 import { formatRefusal, type RefusalFacts, type RefusalHeaders } from '../refusalFacts.js';
@@ -145,18 +145,34 @@ export class ChallengePageError extends Error {
   readonly warnings: string[];
   /** Who refused, and the facts that say so (refusalFacts), when the queue had the page to read. */
   readonly refusal: RefusalFacts | undefined;
-  constructor(url: string, transport: string, warnings: string[] = [], refusal?: RefusalFacts) {
+  constructor(url: string, transport: string, warnings: string[] = [], refusal?: RefusalFacts, what = 'Cloudflare challenge page') {
     const tail = warnings.length
       ? ` server warnings: ${warnings.map(sanitizeForLog).join(' | ')}`
       : '';
     const facts = refusal !== undefined ? ` (${formatRefusal(refusal)})` : '';
-    super(`Cloudflare challenge page received for ${sanitizeForLog(url)} via ${transport} transport${facts}.${tail}`);
+    super(`${what} received for ${sanitizeForLog(url)} via ${transport} transport${facts}.${tail}`);
     this.name = 'ChallengePageError';
     this.url = url;
     this.transport = transport;
     this.warnings = warnings;
     this.refusal = refusal;
   }
+}
+
+/**
+ * The page was a browser check (isBrowserCheck). Same one shot and same `challenge` class as its parent, with
+ * one difference the queue keys on: the stop is the HOST's alone, so it never slows the other stores.
+ */
+export class BrowserCheckError extends ChallengePageError {
+  constructor(url: string, transport: string, refusal?: RefusalFacts) {
+    super(url, transport, [], refusal, 'Browser check');
+    this.name = 'BrowserCheckError';
+  }
+}
+
+/** What a flagged page is called on its log line. */
+function gatePageName(html: string): string {
+  return isBrowserCheck(html) ? 'Browser check' : 'Cloudflare challenge/block page';
 }
 
 /** Content-Type of a POST whose ruleset named none: what an HTML form sends. */
@@ -302,9 +318,9 @@ export function createCapturingFetch(
         // the record. The queue's honesty gate turns a flagged page that persisted nothing into a
         // ChallengePageError; one the ruleset recovered rows from stays a success.
         await captureApiBody(sink, url, html, request);
-        if (isCloudflareChallenge(html)) {
+        if (isChallengePage(html)) {
           // eslint-disable-next-line no-console
-          console.warn(`[FETCH] Cloudflare challenge/block page received for ${sanitizeForLog(url)} via impersonate transport`);
+          console.warn(`[FETCH] ${gatePageName(html)} received for ${sanitizeForLog(url)} via impersonate transport`);
           return { html, challenge: true, transport: 'impersonate', ...meta };
         }
         return { html, ...meta };
@@ -317,9 +333,9 @@ export function createCapturingFetch(
         const html = detail.body;
         const meta = metaFields(detail);
         await captureApiBody(sink, url, html, request);
-        if (isCloudflareChallenge(html)) {
+        if (isChallengePage(html)) {
           // eslint-disable-next-line no-console
-          console.warn(`[FETCH] Cloudflare challenge/block page received for ${sanitizeForLog(url)} via http transport`);
+          console.warn(`[FETCH] ${gatePageName(html)} received for ${sanitizeForLog(url)} via http transport`);
           return { html, challenge: true, transport: 'http', ...meta };
         }
         return { html, ...meta };
@@ -363,9 +379,9 @@ export function createCapturingFetch(
         // post-redirect location is `page.finalUrl`, and it is read with NO fallback: absent means
         // the navigation reported none, which the gate must be able to tell from "ended elsewhere".
         const meta = metaFields({ status: page.statusCode, finalUrl: page.finalUrl });
-        if (isCloudflareChallenge(page.html)) {
+        if (isChallengePage(page.html)) {
           // eslint-disable-next-line no-console
-          console.warn(`[FETCH] Cloudflare challenge/block page received for ${sanitizeForLog(url)} via browser transport`);
+          console.warn(`[FETCH] ${gatePageName(page.html)} received for ${sanitizeForLog(url)} via browser transport`);
           return { html: page.html, challenge: true, transport: 'browser', ...meta };
         }
         return { html: page.html, ...meta };

@@ -15,7 +15,7 @@
  * doors an ExtractContext opens to the network are counted: `fetchBody` (over capturingFetch) and the
  * `scrapePage` / `scrapePageStealth` passthroughs.
  */
-import { isCloudflareChallenge } from './engineServices/challengeDetect.js';
+import { isChallengePage } from './engineServices/challengeDetect.js';
 import type { BrowserLaneFetcher, CapturingFetch } from './engineServices/capturingFetch.js';
 
 /** How many of an extraction's follow-up fetches answered a real page. */
@@ -27,7 +27,7 @@ export interface FollowUpTally {
 export function isRecoveredBody(html: unknown, status: number | undefined, challenge?: boolean): boolean {
   if (challenge === true || typeof html !== 'string' || html.trim().length === 0) return false;
   if (status !== undefined && (status < 200 || status > 299)) return false;
-  return !isCloudflareChallenge(html);
+  return !isChallengePage(html);
 }
 
 /** capturingFetch, counting each follow-up that answered a real page into `tally`. */

@@ -50,12 +50,13 @@
  *             a cut-short pass finished are kept as visited marks (ledger.recent.pagePool). The stop
  *             rules below are the same; see pooledBackfill.
  *
- * END-OF-CATALOG IS CONFIRMED, NEVER INFERRED FROM ONE PAGE. The LISTING lane is still
- * status-blind: /catalog rides the string-returning http fetch, so a Shopify page-cap
- * 400 or a transient 5xx parses as an empty listing here exactly as before. (The RECORD
- * lane no longer is — every ingest transport now surfaces {status, finalUrl} and the
- * queue's status gate fails a 404/410/403/429/5xx as the store's own answer — but that
- * says nothing about the page THIS pass just read.) So an empty / hasMore:false page
+ * END-OF-CATALOG IS CONFIRMED, NEVER INFERRED FROM ONE PAGE. /catalog fails a page the
+ * store refused (a 4xx or 5xx, a browser check, a body that is not the JSON asked for) and
+ * an empty page 1 of a store this ledger knows items of, so neither reads as "nothing new"
+ * or as an end: a refused backfill page is asked again after a day, then weekly. One refusal
+ * is an end, answered as an empty page: the 400 of a store's page cap (a recent read takes
+ * that 400 as a refusal). An empty page can
+ * still be a passing fault of the store, so an empty / hasMore:false page
  * only records an EXHAUSTION CANDIDATE at that cursor and stops the run without
  * advancing. Only when the NEXT run sees the same cursor empty again is the store
  * marked exhausted (cursor kept); items reappearing clear the candidate. A last page CUT SHORT (cap / budget / sick
@@ -86,7 +87,7 @@ import { classifyFetchFailure } from '../services/failureClassifier.js';
 import type { FetchFailureReport, ReportFetchFailure } from '../services/failureReporter.js';
 import type { TraceItem } from '../telemetry.js';
 import type { CrawlerConfig, CrawlerMode } from './config.js';
-import type { Ledger, LedgerEntry, LedgerGapBand, LedgerGapOrigin, LedgerRange, LedgerStore, LedgerVia } from './ledger.js';
+import type { Ledger, LedgerEntry, LedgerGapBand, LedgerGapOrigin, LedgerRange, LedgerRefusedPage, LedgerStore, LedgerVia } from './ledger.js';
 import { isSafeRotatingName } from '../utils/rotatingName.js';
 import {
   createFileListsStateStore,
@@ -476,7 +477,25 @@ export type ListsAlternation = 'off' | 'outside-window' | 'lists' | 'tap' | 'fal
 /** Why the lists DRAIN stopped short. */
 export type ListsDrainStopReason = StopReason | 'store-stopped';
 
-type PageOutcome = { kind: 'page'; items: CatalogItem[]; hasMore: boolean } | { kind: 'stopped'; reason: StopReason };
+/** `refused` = the engine asked the store for the page and it failed (its 502), so asking again costs the store. */
+type PageStopped = { kind: 'stopped'; reason: StopReason; refused?: true };
+type PageOutcome = { kind: 'page'; items: CatalogItem[]; hasMore: boolean; pageCap?: true } | PageStopped;
+
+/** A refused backfill page is asked again after a day, then once a week while it keeps failing. */
+const REFUSED_FIRST_WAIT_MS = 24 * 60 * 60_000;
+const REFUSED_NEXT_WAIT_MS = 7 * REFUSED_FIRST_WAIT_MS;
+
+/**
+ * What is left of the wait a refused page owes, or `garbled` when the saved note cannot be trusted: the caller
+ * then starts the long wait, because an unreadable note must never mean "ask now".
+ */
+function refusedWaitMs(refused: unknown, nowMs: number): number | 'garbled' {
+  const note = (typeof refused === 'object' && refused !== null ? refused : {}) as Partial<LedgerRefusedPage>;
+  const at = typeof note.at === 'string' ? Date.parse(note.at) : Number.NaN;
+  // A time more than one wait ahead is no clock skew.
+  if (!isLedgerPage(note.page) || !Number.isSafeInteger(note.failures) || note.failures! < 1 || !(at <= nowMs + REFUSED_NEXT_WAIT_MS)) return 'garbled';
+  return Math.max(0, at + (note.failures === 1 ? REFUSED_FIRST_WAIT_MS : REFUSED_NEXT_WAIT_MS) - nowMs);
+}
 
 /** One seed list the pass will actually poll, plus the declared ids that collapsed onto its url. */
 interface SeedListTarget {
@@ -601,11 +620,11 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
 const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** GET with an abort-based timeout; rejects on network error / timeout, resolves with the response otherwise. */
-async function httpGet(fetchImpl: FetchLike, url: string, timeoutMs: number): Promise<HttpResponseLike> {
+async function httpGet(fetchImpl: FetchLike, url: string, timeoutMs: number, headers?: Record<string, string>): Promise<HttpResponseLike> {
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
-    return await fetchImpl(url, { method: 'GET', signal: controller.signal });
+    return await fetchImpl(url, { method: 'GET', signal: controller.signal, ...(headers ? { headers } : {}) });
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -968,14 +987,15 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
     where: Record<string, unknown>,
     axis: Phase,
     shape: { label: string; parse: (body: Record<string, unknown>) => T | undefined },
-  ): Promise<{ kind: 'ok'; value: T } | { kind: 'stopped'; reason: StopReason }> => {
-    const stop = (reason: StopReason): { kind: 'stopped'; reason: StopReason } => {
+    headers?: Record<string, string>,
+  ): Promise<{ kind: 'ok'; value: T } | PageStopped> => {
+    const stop = (reason: StopReason): PageStopped => {
       st.stopped = true;
       return { kind: 'stopped', reason };
     };
     let r: GateResult<HttpResponseLike>;
     try {
-      r = await gate.run(() => httpGet(deps.fetch, url, config.requestTimeoutMs));
+      r = await gate.run(() => httpGet(deps.fetch, url, config.requestTimeoutMs, headers));
     } catch (error) {
       st.summary.errors++;
       logger.warn('[CRAWLER] catalog errored', { siteId: st.siteId, ...where, error: errMsg(error) });
@@ -1036,26 +1056,27 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
     }
     if (!res.ok) {
       // PASS-STRATEGY: the engine names a challenge page in its 502 envelope; only an alternated store's tap reads it.
-      if (st.obs && (axis === 'recent' || axis === 'backfill')) {
-        const failure: unknown = await Promise.resolve()
-          .then(() => res.json())
-          .catch(() => undefined);
-        if (isPlainObject(failure) && failure.reason === 'challenge page') st.obs.challenges++;
-      }
+      const answered: unknown = await Promise.resolve()
+        .then(() => res.json())
+        .catch(() => undefined);
+      const failure = isPlainObject(answered) ? answered : {};
+      const reason = typeof failure.reason === 'string' ? failure.reason : undefined;
+      if (st.obs && (axis === 'recent' || axis === 'backfill') && reason === 'challenge page') st.obs.challenges++;
       st.summary.errors++;
-      logger.warn('[CRAWLER] catalog failed', { siteId: st.siteId, ...where, status: res.status });
+      logger.warn('[CRAWLER] catalog failed', { siteId: st.siteId, ...where, status: res.status, ...(reason !== undefined ? { reason } : {}) });
       // E8 — the status here is the SCRAPER's, not the store's: 5xx = our own engine faulting,
       // anything else lands in the operator's triage bucket rather than posing as a store verdict.
-      emitFailure({
+      // A list page the STORE refused is reported by the engine, which saw who refused: one row, not two.
+      if (failure.reported !== true) emitFailure({
         site: st.siteId,
         target: listingTarget(st.siteId, axis, where),
         kind: 'listing',
         origin: 'crawler',
         reasonClass: res.status >= 500 ? 'http_5xx' : 'other',
         httpStatus: res.status,
-        message: `catalog GET answered ${res.status}`,
+        message: `catalog GET answered ${res.status}${reason !== undefined ? `: ${reason}` : ''}`,
       });
-      return stop('failed');
+      return { ...stop('failed'), ...(res.status === 502 ? { refused: true as const } : {}) };
     }
     let body: unknown;
     try {
@@ -1096,11 +1117,11 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
   };
 
   /** One /catalog GET on an axis that answers `{ items: [...] }` — the listing and id-range axes. */
-  const fetchCatalog = async (st: StoreState, url: string, where: Record<string, unknown>, axis: Phase): Promise<PageOutcome> => {
+  const fetchCatalog = async (st: StoreState, url: string, where: Record<string, unknown>, axis: Phase, headers?: Record<string, string>): Promise<PageOutcome> => {
     const out = await fetchCatalogAs(st, url, where, axis, {
       label: 'a listing',
-      parse: (body) => (Array.isArray(body.items) ? { items: sanitizeItems(body.items), hasMore: body.hasMore === true } : undefined),
-    });
+      parse: (body) => (Array.isArray(body.items) ? { items: sanitizeItems(body.items), hasMore: body.hasMore === true, ...(body.pageCap === true ? { pageCap: true as const } : {}) } : undefined),
+    }, headers);
     return out.kind === 'ok' ? { kind: 'page', ...out.value } : out;
   };
 
@@ -1109,8 +1130,59 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
    * recentMaxPages past a saved backfill cursor), and one shared axis label would collapse the two
    * axes' failures onto one row — one attempts counter, and no way to see which axis is broken.
    */
-  const fetchPage = (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> =>
-    fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase);
+  const fetchPage = (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> => {
+    // Page 1 of a store we know items of cannot honestly be empty; only the engine can say so AND name who
+    // answered, so it is told (the `x-known-items` header) and fails an empty page 1 itself.
+    // The phase goes with it, so the row the engine writes is the one this crawler's own rows use (listingTarget).
+    const known = page === 1 && Object.keys(st.ledger!.enqueued).length > 0;
+    return fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase, { 'x-list-axis': phase, ...(known ? { 'x-known-items': '1' } : {}) });
+  };
+
+  /**
+   * The store refused a backfill page: keep the cursor, and note the refusal so the next passes wait
+   * (refusedWaitMs). Nothing about the end of the catalogue is recorded.
+   */
+  const noteRefusedPage = async (st: StoreState, page: number, cursor: number): Promise<void> => {
+    const b = st.ledger!.backfill;
+    b.refused = { page, failures: b.refused?.page === page ? b.refused.failures + 1 : 1, at: iso() };
+    b.cursor = cursor;
+    b.updatedAt = iso();
+    await persist(st);
+  };
+
+  /** Whether the backfill must still leave a refused page alone. A note that cannot be read starts the long wait. */
+  const waitsForRefusedPage = async (st: StoreState): Promise<boolean> => {
+    const b = st.ledger!.backfill;
+    if (b.refused === undefined) return false;
+    const left = refusedWaitMs(b.refused, now());
+    if (left === 'garbled') {
+      logger.warn('[CRAWLER] backfill: the refused-page note is unreadable, waiting 7 days', { siteId: st.siteId });
+      b.refused = { page: isLedgerPage(b.cursor) ? b.cursor : 2, failures: 2, at: iso() };
+      await persist(st);
+      return true;
+    }
+    if (left > 0) logger.info('[CRAWLER] backfill waits: the store refused this page', { siteId: st.siteId, ...b.refused, hoursLeft: Math.ceil(left / 3_600_000) });
+    return left > 0;
+  };
+
+  /**
+   * A page-cap answer (HTTP 400 past the last page) ends a backfill. The recent read looks at the first few
+   * pages only, where a 400 is a refusal: an error, a row, and the store is left alone for this run.
+   */
+  const refuseRecentPageCap = (st: StoreState, page: number): void => {
+    st.summary.errors++;
+    st.stopped = true;
+    logger.warn('[CRAWLER] recent page refused with HTTP 400', { siteId: st.siteId, page });
+    emitFailure({
+      site: st.siteId,
+      target: listingTarget(st.siteId, 'recent', { page }),
+      kind: 'listing',
+      origin: 'crawler',
+      reasonClass: 'other',
+      httpStatus: 400,
+      message: 'the store answered 400 to a recent list page',
+    });
+  };
 
   const enqueueItem = async (st: StoreState, collectUrl: string, itemId: string, priority?: 'COLD'): Promise<PostOutcome> => {
     let r: GateResult<HttpResponseLike>;
@@ -1302,6 +1374,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
     for (let page = 1; page <= config.recentMaxPages; page++) {
       const out = await fetchPage(st, page, 'recent');
       if (out.kind !== 'page') return;
+      if (out.pageCap) return refuseRecentPageCap(st, page);
       st.summary.pagesFetched++;
       st.summary.recentPages++;
       st.deepestRecentPage = page;
@@ -1343,13 +1416,16 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
         return;
       }
     }
+    // (No await without a note: a store that owes no wait keeps its turn among the parallel stores.)
+    if (b.refused !== undefined && (await waitsForRefusedPage(st))) return;
     if (isPooled(st.siteId)) return pooledBackfill(st);
 
     // Resume the saved cursor; otherwise start just past the recent phase's deepest page (page 2 at minimum).
     let cursor = b.cursor ?? Math.max(2, st.deepestRecentPage + 1);
     for (let i = 0; i < config.backfillPagesPerRun; i++) {
       const out = await fetchPage(st, cursor, 'backfill');
-      if (out.kind !== 'page') return;
+      if (out.kind !== 'page') return out.refused ? noteRefusedPage(st, cursor, cursor) : undefined;
+      if (b.refused?.page === cursor) delete b.refused; // saved with the page, below
       st.summary.pagesFetched++;
       st.summary.backfillPages++;
       const { allAttempted } = await processPage(st, out.items, 'backfill');
@@ -1369,7 +1445,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
         return;
       }
       if (exhaustionSignal) {
-        // Never trust one empty page (the LISTING fetch is still status-blind — see the header).
+        // Never trust one empty page (see the header).
         // Confirm across runs at the SAME cursor.
         if (b.exhaustedAt !== undefined || b.exhaustCandidateCursor === cursor) {
           clearExhaustion(ledger);
@@ -1509,7 +1585,8 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       fetched++;
       st.summary.pagePicks!.push(page);
       const out = await fetchPage(st, page, 'backfill');
-      if (out.kind !== 'page') return;
+      if (out.kind !== 'page') return out.refused ? noteRefusedPage(st, page, lowestUnvisited(start, visited)) : undefined;
+      if (b.refused?.page === page) delete b.refused; // saved by the commit below
       st.summary.pagesFetched++;
       st.summary.backfillPages++;
       const { allAttempted } = await processPage(st, out.items, 'backfill');

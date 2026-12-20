@@ -16,7 +16,7 @@
  * PURE and light on imports: the record gate that uses it is reachable from the CronJob CLIs. Every
  * input is untrusted; a bag that throws reads as empty, and nothing here throws.
  */
-import { isCloudflareBlockPage, isCloudflareChallenge } from './engineServices/challengeDetect.js';
+import { isBrowserCheck, isCloudflareBlockPage, isCloudflareChallenge } from './engineServices/challengeDetect.js';
 import { sanitizeForLog } from '../utils/security.js';
 
 /** The header facts a transport read off one response. Each key is present only when seen. */
@@ -35,6 +35,7 @@ export interface RefusalHeaders {
 export type BodyKind =
   | 'cloudflare-challenge'
   | 'cloudflare-block'
+  | 'browser-check'
   | 'access-restricted'
   | 'storefront-theme'
   | 'shopify-denied'
@@ -202,6 +203,7 @@ export function bodyKindOf(body: unknown): BodyKind {
   const trimmed = head.trimStart();
   if (trimmed === '') return 'empty';
   if (isCloudflareChallenge(head)) return isCloudflareBlockPage(head) ? 'cloudflare-block' : 'cloudflare-challenge';
+  if (isBrowserCheck(head)) return 'browser-check';
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
   if (head.includes(ACCESS_RESTRICTED_BANNER)) return 'access-restricted';
   if (STOREFRONT_THEME_MARKERS.some(marker => head.includes(marker))) return 'storefront-theme';
@@ -224,6 +226,7 @@ export function lengthBucket(length: number): string {
  * THE RULE, in one place, first match wins. `cloudflare` is said only on PROOF that Cloudflare made
  * the answer: Cloudflare rewrites `server: cloudflare` on every response it proxies, origin answers
  * included, so that header alone proves only that the answer passed through it.
+ *   0. the storefront platform's browser-check page → shopify, whatever the headers say.
  *   1. `cf-mitigated` present: Cloudflare marked the answer as its own → cloudflare.
  *   2. a Cloudflare challenge or block body → cloudflare.
  *   3. the store's own content-protection page (access-restricted) → store.
@@ -233,6 +236,7 @@ export function lengthBucket(length: number): string {
  * A `storefront-theme` body has no rule of its own: the headers decide (rules 4-6), never "store".
  */
 export function refusedByOf(facts: Omit<RefusalFacts, 'refusedBy'>): RefusedBy {
+  if (facts.kind === 'browser-check') return 'shopify';
   if (facts.cfMitigated !== undefined) return 'cloudflare';
   if (facts.kind === 'cloudflare-challenge' || facts.kind === 'cloudflare-block') return 'cloudflare';
   if (facts.kind === 'access-restricted') return 'store';

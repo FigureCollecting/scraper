@@ -22,7 +22,7 @@
 import { resolveByIdUrl } from './retrievalPlanner.js';
 import { extractRecords } from '../services/engineServices/extractRecords.js';
 import { DEFAULT_FETCH_BODY_GAP_MS, safeHostname } from '../services/engineServices/extractContext.js';
-import { isCloudflareChallenge } from '../services/engineServices/challengeDetect.js';
+import { isChallengePage } from '../services/engineServices/challengeDetect.js';
 import { getChallengeCooldown, type ChallengeCooldown } from '../services/challengeCooldown.js';
 import { sanitizeForLog } from '../utils/security.js';
 import type { ProfileRegistry } from './profileRegistry.js';
@@ -219,10 +219,10 @@ export function assembleResolve(services: ResolveServices): Resolve {
           // sets a `challenge` flag, so detect it on the body here: OPEN the host's cooldown (so the
           // queue and the lookup fan-out then leave it alone) and fail THIS id. Checked BEFORE the
           // status gate so a 200 interstitial that rendered opens the cooldown too, not only a 5xx.
-          const challenge = isCloudflareChallenge(html);
-          // A pause host's refusal (a challenge, a 403, a 429) is decided where every caller's is.
+          const challenge = isChallengePage(html);
+          // A browser check, or a pause host's refusal (a challenge, a 403, a 429), is decided where every caller's is.
           const decided =
-            host === undefined ? undefined : decidePause({ cooldown: cd, store: getCfCookieStore() }, { url, host, lane: 'browser', status: statusCode, challenge });
+            host === undefined ? undefined : decidePause({ cooldown: cd, store: getCfCookieStore() }, { url, host, lane: 'browser', status: statusCode, body: html, challenge });
           if (challenge) {
             // fetchDetail is the pooled BROWSER lane, so the browser floor applies.
             if (host !== undefined && decided === undefined) cd.open(host, 'detail challenge page', 'browser');

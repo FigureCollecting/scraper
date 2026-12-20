@@ -28,7 +28,6 @@ import { getHostClock, type HostClock } from '../hostClock.js';
 import { trackAnswer, type AnswerTracker } from '../answerCount.js';
 import { getCfCookieStore } from '../cookieJar.js';
 import { decidePause } from '../gateSignal.js';
-import { hostPause } from '../hostPause.js';
 import type { HostRateLimiter } from '../../driver/hostRateLimiter.js';
 import type { ImageBytesFailure, ImageBytesFetcher, ImageFetchOptions, ImageBytesResult } from './imageBytes.js';
 
@@ -172,7 +171,7 @@ export function paceImageBytesByHost(
         if (cooling > 0) {
           return { refused: { ok: false, reason: 'refused', detail: `${host} began cooling from a Cloudflare challenge while this image waited; another ${Math.ceil(cooling / 1000)}s` } };
         }
-        if (hostPause().covers(host) && !(deps.gate ?? getChallengeCooldown()).claimTrial(host)) return { refused: TRIAL_OUT(host) };
+        if (!(deps.gate ?? getChallengeCooldown()).claimTrial(host)) return { refused: TRIAL_OUT(host) };
         limiter.recordDispatch(host, at);
         hostClock.settle(host, at, floor);
         const sent = fetcher(url, options);
@@ -196,7 +195,7 @@ export function paceImageBytesByHost(
     if (cooling > 0) {
       return { ok: false, reason: 'refused', detail: `${host} is cooling from a Cloudflare challenge for another ${Math.ceil(cooling / 1000)}s` };
     }
-    const paused = hostPause().covers(host);
+    const paused = (deps.gate ?? getChallengeCooldown()).oneFirst(host);
     // After a stop, one send at a time until a clean page: an image never takes a trial already out.
     if (paused && (deps.gate ?? getChallengeCooldown()).trialBusy(host)) return TRIAL_OUT(host);
     const floor = hostClock.floorFor(host);
