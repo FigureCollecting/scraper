@@ -161,6 +161,15 @@ describe('one command, one request', () => {
     expect(TrialLedger.open(ledger).rows()).toMatchObject([{ outcome: null }]);
   });
 
+  it('a cut 200 that is neither the check nor the product is no refusal, and is still not asked again', async () => {
+    await init();
+    const prepare = async () => ({ send: async () => answer({ body: '<html>', cut: true, failure: 'cut' }), close: async () => undefined });
+    expect(await run(args(), { prepare })).toBe(0);
+    expect(JSON.parse(lines[1])).toMatchObject({ outcome: 'other', status: 200, refused: false, cut: true, failure: 'cut' });
+    expect(await run(args({ attempt: '2' }), { prepare, now: () => 1_800_000_000_000 + 3_600_000 })).toBe(2);
+    expect(lines.at(-1)).toContain('got no answer');
+  });
+
   it('the self-test sets the exit code and needs no ledger', async () => {
     expect(await run(['--selftest'], { selftest: async () => true })).toBe(0);
     expect(await run(['--selftest'], { selftest: async () => false })).toBe(1);
@@ -196,12 +205,17 @@ describe('what an answer means', () => {
   const ld = (data: unknown) => `<html><head><script type="application/ld+json">${JSON.stringify(data)}</script></head></html>`;
   const product = (handle: string, more: object = {}) => ({ '@type': 'Product', url: `https://solarisjapan.com/products/${handle}`, ...more });
   const canonical = (href: string) => `<html><head><link rel="canonical" href="${href}"></head></html>`;
+  const json = (attribute: string, data: unknown) => `<script type="application/json" ${attribute}>${JSON.stringify(data)}</script>`;
+  const main = (handle: string) => json('data-product-json', { id: 1, handle, variants: [] });
+  const related = (handle: string) => json('data-related-products', [{ id: 2, handle }]);
   it.each([
     ['a canonical address', canonical(SOLARIS)], ['a canonical address without its host', canonical('/products/some-figure')],
     ['the type as a list', ld(product('some-figure', { '@type': ['Product'] }))], ['the type as an address', ld(product('some-figure', { '@type': 'https://schema.org/Product' }))],
     ['an address with a variant', ld(product('some-figure', { url: `${SOLARIS}?variant=1` }))], ['a graph', ld({ '@graph': [{ '@type': 'BreadcrumbList' }, product('some-figure')] })],
     ['a line break inside the data', ld(product('some-figure', { name: 'X' })).replace('X', 'a\nb')],
     ['one broken block beside a good one', `<script type="application/ld+json">{oops</script>${ld(product('some-figure'))}`],
+    ['the handle in its main product JSON alone', main('some-figure')], ['its main product JSON beside data without an address', ld({ '@type': 'Product', name: 'x' }) + main('some-figure')],
+    ['its main product JSON beside related products', main('some-figure') + related('other')], ['its canonical address beside products listed below it', canonical(SOLARIS) + ld([product('other')])],
   ])('solaris: the product by %s', (_what, body) => {
     expect(holdsProduct('solaris', SOLARIS, body)).toBe(true);
   });
@@ -210,6 +224,11 @@ describe('what an answer means', () => {
     ['a list that holds ours', ld({ '@type': 'ItemList', itemListElement: [{ item: product('some-figure') }] })], ['several products, ours among them', ld([product('some-figure'), product('other')])],
     ['a breadcrumb to ours and another product', ld({ '@type': 'BreadcrumbList', url: SOLARIS }) + ld(product('other'))], ['another shop with the same path', ld(product('', { url: 'https://other.example/products/some-figure' }))],
     ['product data without an address', ld({ '@type': 'Product', name: 'x' })], ['another canonical address', canonical(`${SOLARIS}-2`)], ['an address that is none', ld(product('', { url: 'http://[' }))], ['data that is no object', ld(null)],
+    ['another main product with ours in its related block', main('other') + related('some-figure')], ['another main product with ours in a product JSON below it', main('other') + main('some-figure')],
+    ['another main product that holds ours', json('data-product-json', { id: 1, handle: 'other', related: [{ handle: 'some-figure' }] })], ['a related block alone', related('some-figure')],
+    ['a list in the place of the main product JSON', json('data-product-json', [{ handle: 'some-figure' }, { handle: 'other' }])],
+    ['another canonical address with ours in a product JSON', canonical(`${SOLARIS}-2`) + main('some-figure')], ['another product by its data with ours in a product JSON', ld(product('other')) + main('some-figure')],
+    ['a longer handle', main('some-figure-2')],
   ])('solaris: %s is not the product', (_what, body) => {
     expect(holdsProduct('solaris', SOLARIS, body)).toBe(false);
   });
@@ -374,15 +393,30 @@ describe('cells N and B on a local server', () => {
     expect(got.body.length).toBeLessThan(10 << 20);
   });
 
-  it('N gives up after a minute', async () => {
+  it.each(['N', 'B'] as const)('%s gives up after a minute and calls it a timeout', async cell => {
     const real = global.setTimeout;
-    jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => real(fn, ms === 60_000 ? 50 : ms)) as never);
+    jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => real(fn, ms === 60_000 ? 300 : ms)) as never);
     reply = () => undefined;
-    const none = await send('N');
+    const none = await send(cell);
     expect(none).toMatchObject({ failure: 'timeout' });
     expect(none.status).toBeUndefined();
     reply = (_req, res) => { res.writeHead(403); res.write(CHECK_BUTTON); }; // and never an end
-    expect(await send('N')).toMatchObject({ status: 403, failure: 'timeout', cut: true, body: CHECK_BUTTON });
+    expect(await send(cell)).toMatchObject({ status: 403, failure: 'timeout', cut: true, body: CHECK_BUTTON });
+    reply = (_req, res) => { res.writeHead(302, { location: '/moved', 'content-length': '5000' }); res.flushHeaders(); };
+    expect(await send(cell)).toMatchObject({ status: 302, failure: 'timeout', cut: true, body: '' });
+  });
+
+  it.each([
+    ['N', 403, ''], ['B', 403, ''], ['N', 403, '<!doctype html><html>'], ['B', 403, '<!doctype html><html>'], ['N', 302, ''], ['B', 302, ''],
+  ] as const)('%s keeps a %d that breaks off after "%s"', async (cell, status, part) => {
+    reply = (req, res) => {
+      res.writeHead(status, { 'content-length': '5000', location: '/moved' });
+      if (part) res.write(part); else res.flushHeaders();
+      setTimeout(() => req.socket.destroy(), 100);
+    };
+    const got = await send(cell);
+    expect(got).toMatchObject({ status, body: part, cut: true, failure: 'connection' });
+    expect(isRefusal(judge('solaris', SOLARIS, got), got)).toBe(status === 403);
   });
 
   const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/157.0.0.0 Safari/537.36';
@@ -475,8 +509,8 @@ describe('cell A', () => {
 
   const PAGE = Buffer.from(productPage('/products/some-figure'));
   /** A Chrome whose session answers the load with `events`, and whose body ends, stalls or breaks off after PAGE. */
-  function chrome(events: [string, object][], argv = argvOf(), version = 'Chrome/157.0.8103.50', after: 'end' | 'stall' | 'break' = 'end') {
-    const pieces = [PAGE.subarray(0, 20), PAGE.subarray(20)];
+  function chrome(events: [string, object][], argv = argvOf(), version = 'Chrome/157.0.8103.50', after: 'end' | 'stall' | 'break' = 'end', content = PAGE) {
+    const pieces = [content.subarray(0, 20), content.subarray(20)];
     const session = Object.assign(new EventEmitter(), {
       send: jest.fn(async (method: string, _params?: { requestId?: string }): Promise<object> => {
         if (method === 'Page.navigate') for (const [name, event] of events) session.emit(name, event);
@@ -535,12 +569,24 @@ describe('cell A', () => {
   });
 
   it.each([
-    ['shorter than announced', [{ name: 'Content-Length', value: String(PAGE.length + 1) }], true], ['as long as announced', [{ name: 'content-length', value: String(PAGE.length) }], false],
-    ['of no announced length', [], 'unknown'], ['compressed', [{ name: 'content-length', value: '9999' }, { name: 'content-encoding', value: 'br' }], 'unknown'],
-  ])('Chrome does not report a cut body: one %s', async (_what, headers, cut) => {
-    const fake = chrome(answered(headers as never));
+    ['shorter than announced', PAGE, { 'Content-Length': PAGE.length + 1 }, true], ['as long as announced', PAGE.subarray(0, 90), { 'content-length': 90 }, false],
+    ['of no announced length that reaches its end', PAGE, {}, false], ['of no announced length that does not', PAGE.subarray(0, 90), {}, true],
+    ['compressed, that reaches its end', PAGE, { 'content-length': 9999, 'content-encoding': 'br' }, false], ['compressed, that does not', PAGE.subarray(0, 90), { 'content-length': 90, 'content-encoding': 'br' }, true],
+    ['of JSON, whole', Buffer.from(PRODUCT_JS), {}, false], ['of JSON, broken off', Buffer.from(PRODUCT_JS).subarray(0, 30), {}, true],
+    ['with text after its end', Buffer.concat([PAGE, Buffer.from('<p>more')]), {}, 'unknown'], ['with a line break after its end', Buffer.concat([PAGE, Buffer.from('\n')]), {}, false],
+    ['of plain words', Buffer.from('Forbidden, and some more words'), {}, 'unknown'],
+  ])('Chrome does not report a cut body: one %s', async (_what, content, headers, cut) => {
+    const fake = chrome(answered(Object.entries(headers).map(([name, value]) => ({ name, value: String(value) }))), undefined, undefined, 'end', content);
     const got = await (await prepareCell('A', SOLARIS, ENV, fake.launch)).send();
     expect(got.cut ?? 'unknown').toBe(cut);
+    expect(got.failure).toBe(cut === true ? 'cut' : undefined);
+  });
+
+  it('a redirect is stopped before its body, so whether that was cut is unknown', async () => {
+    const fake = chrome([request('1'), raw(), held({ responseStatusCode: 302, responseHeaders: [{ name: 'content-length', value: '5000' }] })]);
+    const got = await (await prepareCell('A', SOLARIS, ENV, fake.launch)).send();
+    expect(got).toMatchObject({ status: 302, body: '' });
+    expect([got.cut, got.failure]).toEqual([undefined, undefined]);
   });
 
   it.each([['Failed', 'connection'], ['TimedOut', 'timeout']])('a load that ends with %s is no answer', async (responseErrorReason, failure) => {

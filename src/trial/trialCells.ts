@@ -100,11 +100,28 @@ const headerOf = (headers: Protocol.Network.Headers, name: string): string | und
 /** Small, because Chrome hands out a piece only when it is full: a stalled body loses at most the last one. */
 const PIECE_BYTES = 1024;
 
-/** Chrome does not say that a body ended early, so its length is held against the announced one, where it can be. */
-function cutShort(headers: Answer['headers'], size: number): boolean | undefined {
+/**
+ * Whether a body ended early. Chrome gives no sign of it, so this reads the answer itself: its length against
+ * the announced one, or, when none was announced for these bytes, whether the document reaches its own end.
+ * Undefined when neither can tell.
+ */
+function cutShort(headers: Answer['headers'], body: Buffer): boolean | undefined {
   const value = (name: string) => headers.find(([key]) => key.toLowerCase() === name)?.[1];
   const announced = value('content-length');
-  return announced === undefined || value('content-encoding') !== undefined ? undefined : size < Number(announced);
+  if (announced !== undefined && value('content-encoding') === undefined) return body.length < Number(announced);
+  const text = body.toString('utf8').trim();
+  if (text.startsWith('<')) {
+    const end = /<\/html\s*>/i.exec(text);
+    if (end === null) return true;
+    return end.index + end[0].length === text.length ? false : undefined; // text after the end may have been cut
+  }
+  if (!/^[{[]/.test(text)) return undefined;
+  try {
+    JSON.parse(text);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -158,9 +175,11 @@ async function loadOnce(cdp: CDPSession, url: string, version: string): Promise<
   await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }, { urlPattern: '*', requestStage: 'Response' }] });
   cdp.send('Page.navigate', { url }).catch(() => undefined); // it ends with the failed load
   const ended = await within(loaded.then(failure => ({ failure })), ANSWER_TIMEOUT_MS);
-  const failure = ended ? ended.failure : 'timeout';
   const body = Buffer.concat(pieces);
-  const cut = status === undefined ? undefined : failure !== undefined ? true : cutShort(headers, body.length);
+  const broke = ended ? ended.failure : 'timeout';
+  const redirect = status !== undefined && status >= 300 && status < 400; // stopped before its body
+  const cut = status === undefined || (redirect && broke === undefined) ? undefined : broke !== undefined || cutShort(headers, body);
+  const failure = broke ?? (cut === true ? 'cut' : undefined);
   const raw = status === undefined ? undefined : await within(rawAnswer, 1000);
   const cookies = raw ? (headerOf(raw.headers, 'set-cookie') ?? '').split('\n').filter(Boolean) : [];
   const agent = headerOf(sentHeaders, 'user-agent');
@@ -246,24 +265,21 @@ function sendPlain(url: string): Promise<Answer> {
 
 /** Today's reader with two differences: redirects are not followed, and no stored cookie is ever added. */
 async function sendImpit(url: string): Promise<Answer> {
+  let status: number | undefined;
   let headers: [string, string][] = [];
-  let failure: string | undefined;
-  const wordFor = (err: unknown): string => (/timeout/i.test((err as Error).name) ? 'timeout' : 'connection');
-  const makeImpit: MakeImpit = async (browser, cookieJar, timeout) => {
+  const chunks: Uint8Array[] = [];
+  const makeImpit: MakeImpit = async (browser, cookieJar) => {
     const { Impit } = await import('impit');
-    const impit = new Impit({ browser: browser as never, followRedirects: false, timeout, cookieJar: cookieJar as never });
+    // The wait is the one of the other cells, kept below: impit gives its own timeout no name of its own.
+    const impit = new Impit({ browser: browser as never, followRedirects: false, timeout: ANSWER_TIMEOUT_MS * 2, cookieJar: cookieJar as never });
     return {
       fetch: async (target: string, init: object) => {
         const res = await impit.fetch(target, init);
+        status = res.status;
         headers = [...res.headers.entries()];
         // Read piece by piece, so that a body that breaks off leaves what came before.
         const text = async (): Promise<string> => {
-          const chunks: Uint8Array[] = [];
-          try {
-            for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) chunks.push(chunk);
-          } catch (err) {
-            failure = wordFor(err);
-          }
+          for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) chunks.push(chunk);
           return Buffer.concat(chunks).toString('utf8');
         };
         return { status: res.status, url: res.url, headers: res.headers, text };
@@ -272,12 +288,13 @@ async function sendImpit(url: string): Promise<Answer> {
   };
   const client: Client = { agent: DEFAULT_PROFILE, seen: 'profile' };
   const fetchDetail = createImpitFetchDetailed(makeImpit, { store: { cookiesFor: () => undefined, userAgentFor: () => undefined } });
-  try {
-    const { status, body } = await fetchDetail(url, { browser: DEFAULT_PROFILE });
-    return { status, headers, body, http: 'unknown', client, cut: failure !== undefined, ...(failure !== undefined ? { failure } : {}) };
-  } catch (err) {
-    return { headers: [], body: '', http: 'unknown', client, failure: wordFor(err) };
-  }
+  const read = fetchDetail(url, { browser: DEFAULT_PROFILE }).then(() => ({ failure: undefined }), () => ({ failure: 'connection' }));
+  const { failure } = (await within(read, ANSWER_TIMEOUT_MS)) ?? { failure: 'timeout' };
+  return {
+    ...(status !== undefined ? { status, cut: failure !== undefined } : {}),
+    ...(failure !== undefined ? { failure } : {}),
+    headers, body: Buffer.concat(chunks).toString('utf8'), http: 'unknown', client,
+  };
 }
 
 /** Everything that can fail before the request leaves happens here, so a fault costs no slot. */

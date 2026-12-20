@@ -53,9 +53,15 @@ export function holdsProduct(store: TrialStore, url: string, body: string): bool
     }
   }
   const $ = load(body);
-  if (isPage($('link[rel="canonical" i]').attr('href'), url)) return true;
+  const canonical = $('link[rel="canonical" i]').attr('href');
+  if (canonical) return isPage(canonical, url);
+  // Without one: the address of its Product data and the handle of its main product JSON. All that is stated must
+  // agree, so a product shown below another one never counts as the page's own.
   const products = $('script[type="application/ld+json" i]').toArray().flatMap(el => statedObjects($(el).text())).filter(isProduct);
-  return products.length > 0 && products.every(product => isPage(product.url, url) || isPage(product['@id'], url));
+  const addresses = products.flatMap(product => [product.url ?? product['@id'] ?? []].flat());
+  const handles = $('script[data-product-json]').toArray().flatMap(el => statedObjects($(el).text())).map(product => `/products/${String(product.handle)}`);
+  const stated = [...addresses, ...handles];
+  return stated.length > 0 && stated.every(address => isPage(address, url));
 }
 
 export function judge(store: TrialStore, url: string, answer: Answer): TrialOutcome {
