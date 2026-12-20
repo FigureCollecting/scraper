@@ -30,11 +30,14 @@ describe('politeness invariant', () => {
     // U2 (SCRAPE_ADAPTIVE_PACE, off by default): the pace's cap, applied floors and observer view; the unused
     // lastSendAt removed (MFC-RATE2 round 2, N2). Reviewed under MFC-RATE2 U2 rounds 1-2.
     ['hostClock.ts', 'ccc69d58eaf9d965ea947d54548f5302f5a25ac30a663c95eca3119a3d65ac12'],
-    ['hostClockSend.ts', 'b5c780851554aad2d88131ccf15b448ba43aa431e3f37e1b5d849ae90de13af0'],
+    // Browser check: the one-trial rule after a stop also holds a host that is on no list (oneFirst). It only adds
+    // waiting; no floor, cap or window moved.
+    ['hostClockSend.ts', 'a1039dcc9925e35a9b3c03842b3bb597217861fc12c8ea2e489998dd4f941d5d'],
     // The cooldown windows, their doubling ladder, the 6 h ceiling and BROWSER_LANE_MIN_WINDOW_MS.
     // U2 (SCRAPE_ADAPTIVE_PACE, off by default): the window listener (bot check, stop, pause, refusal) the pace
     // reads. Politeness review: MFC-RATE2 U2 challenger rounds CHAL-U2-R1..R3 (verdict PASS), rulings RULING-U2-R1/R2.
-    ['challengeCooldown.ts', '06b83efdf53b696a568cfbed2c1dba7888b91cea528922cc67ec1bdb525aec1c'],
+    // Browser check: oneFirst() added (a read of two existing facts); the windows and the ladder are unchanged.
+    ['challengeCooldown.ts', '19293efb3ce1e73c0cb1cc87c3017d0e031dc1cb6cf838681abc29626d898ca3'],
   ])('leaves %s byte-identical', (name, pinned) => {
     expect(sha(file(name))).toBe(pinned);
   });

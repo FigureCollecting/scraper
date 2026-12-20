@@ -446,7 +446,8 @@ export class ChallengeCooldown {
 
   /**
    * ONE FIRST after a stop (a SCRAPE_HOST_PAUSE host, or any host that answered a browser check). From the
-   * stop's opening until a clean page, the host owes a trial: once the window ends, one send at a time, each one waiting for the answer of the last, until one
+   * stop's opening until a clean page, the host owes a trial: once the window ends, one send at a time, each
+   * one waiting for the answer of the last, until one
    * is clean. A fresh bot check on the trial opens the next stop, doubled by the streak as before. Saved.
    */
   requireTrial(host: string): void {

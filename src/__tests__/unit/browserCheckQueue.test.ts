@@ -14,7 +14,9 @@ jest.mock('../../services/webhookClient', () => ({
 }));
 
 import { assembleCatalog } from '../../driver/assembleCatalog';
+import { HostRateLimiter } from '../../driver/hostRateLimiter';
 import { buildProfileRegistry } from '../../driver/profileRegistry';
+import { paceImageBytesByHost } from '../../services/images/imageBytesPacing';
 
 const SHOP = 'shop.test';
 const followUp = jest.fn();
@@ -107,6 +109,24 @@ it('the trial belongs to one sender: while it is out, a list page and a second f
   expect(await listing).toMatchObject({ status: 'ok' });
   expect(rig.sends.map(s => s.url)).toContain(item(2));
   expect(rig.queue.getStats()).toMatchObject({ completed: 1, failed: 1 });
+});
+
+it.each(['off', SHOP])('an image of the store never takes a trial that is out, and takes it when it is free (host clock %s)', async clockScope => {
+  rig = makeRig({ specs: STORES, clockScope, latencyMs: 20_000, answer: () => refusal });
+  rig.enqueue(item(1));
+  await advance(31 * MIN, 5000);
+  const images = paceImageBytesByHost(
+    async url => { await rig.transport(url); return { ok: true, bytes: Buffer.from('x'), contentType: 'image/png', status: 200, finalUrl: url, headers: {} } as any; },
+    new HostRateLimiter(() => undefined), { cooldown: rig.cooldown, hostClock: rig.clock, gate: rig.cooldown },
+  );
+  const first = images(`https://${SHOP}/a.png`);
+  const raced = images(`https://${SHOP}/b.png`);
+  await advance(10_000, 500);
+  expect(rig.sends).toHaveLength(2); // the refused page, then one image
+  expect(await raced).toMatchObject({ ok: false, reason: 'refused' });
+  expect(await images(`https://${SHOP}/c.png`)).toMatchObject({ ok: false, detail: expect.stringContaining('one trial request') });
+  await advance(20_000, 1000);
+  expect(await first).toMatchObject({ ok: true });
 });
 
 it.each(CHECKS)('a check on one store leaves every other store\'s pace alone: %s', async (_name, body) => {

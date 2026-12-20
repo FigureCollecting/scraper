@@ -601,11 +601,11 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
 const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** GET with an abort-based timeout; rejects on network error / timeout, resolves with the response otherwise. */
-async function httpGet(fetchImpl: FetchLike, url: string, timeoutMs: number): Promise<HttpResponseLike> {
+async function httpGet(fetchImpl: FetchLike, url: string, timeoutMs: number, headers?: Record<string, string>): Promise<HttpResponseLike> {
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
-    return await fetchImpl(url, { method: 'GET', signal: controller.signal });
+    return await fetchImpl(url, { method: 'GET', signal: controller.signal, ...(headers ? { headers } : {}) });
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -968,14 +968,15 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
     where: Record<string, unknown>,
     axis: Phase,
     shape: { label: string; parse: (body: Record<string, unknown>) => T | undefined },
-  ): Promise<{ kind: 'ok'; value: T } | { kind: 'stopped'; reason: StopReason }> => {
+    headers?: Record<string, string>,
+  ):Promise<{ kind: 'ok'; value: T } | { kind: 'stopped'; reason: StopReason }> => {
     const stop = (reason: StopReason): { kind: 'stopped'; reason: StopReason } => {
       st.stopped = true;
       return { kind: 'stopped', reason };
     };
     let r: GateResult<HttpResponseLike>;
     try {
-      r = await gate.run(() => httpGet(deps.fetch, url, config.requestTimeoutMs));
+      r = await gate.run(() => httpGet(deps.fetch, url, config.requestTimeoutMs, headers));
     } catch (error) {
       st.summary.errors++;
       logger.warn('[CRAWLER] catalog errored', { siteId: st.siteId, ...where, error: errMsg(error) });
@@ -1097,11 +1098,11 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
   };
 
   /** One /catalog GET on an axis that answers `{ items: [...] }` — the listing and id-range axes. */
-  const fetchCatalog = async (st: StoreState, url: string, where: Record<string, unknown>, axis: Phase): Promise<PageOutcome> => {
+  const fetchCatalog = async (st: StoreState, url: string, where: Record<string, unknown>, axis: Phase, headers?: Record<string, string>): Promise<PageOutcome> => {
     const out = await fetchCatalogAs(st, url, where, axis, {
       label: 'a listing',
       parse: (body) => (Array.isArray(body.items) ? { items: sanitizeItems(body.items), hasMore: body.hasMore === true, ...(body.pageCap === true ? { pageCap: true as const } : {}) } : undefined),
-    });
+    }, headers);
     return out.kind === 'ok' ? { kind: 'page', ...out.value } : out;
   };
 
@@ -1110,27 +1111,30 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
    * recentMaxPages past a saved backfill cursor), and one shared axis label would collapse the two
    * axes' failures onto one row — one attempts counter, and no way to see which axis is broken.
    */
-  const fetchPage = async (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> => {
+  const fetchPage = (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> => {
     // Page 1 of a store we know items of cannot honestly be empty; only the engine can say so AND name who
-    // answered, so it is told (`known=1`) and fails an empty page 1 itself.
-    const known = page === 1 && Object.keys(st.ledger!.enqueued).length > 0 ? '&known=1' : '';
-    const out = await fetchCatalog(st, `${catalogUrl(st.siteId, page)}${known}`, { page }, phase);
-    if (out.kind !== 'page' || out.pageCap !== true || phase !== 'recent') return out;
-    // THE PAGE CAP (HTTP 400 past the last page) ends a backfill. The recent read looks at the first few pages
-    // only, where a 400 is a refusal.
+    // answered, so it is told (the `x-known-items` header) and fails an empty page 1 itself.
+    const known = page === 1 && Object.keys(st.ledger!.enqueued).length > 0 ? { 'x-known-items': '1' } : undefined;
+    return fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase, known);
+  };
+
+  /**
+   * A page-cap answer (HTTP 400 past the last page) ends a backfill. The recent read looks at the first few
+   * pages only, where a 400 is a refusal: an error, a row, and the store is left alone for this run.
+   */
+  const refuseRecentPageCap = (st: StoreState, page: number): void => {
     st.summary.errors++;
     st.stopped = true;
     logger.warn('[CRAWLER] recent page refused with HTTP 400', { siteId: st.siteId, page });
     emitFailure({
       site: st.siteId,
-      target: listingTarget(st.siteId, phase, { page }),
+      target: listingTarget(st.siteId, 'recent', { page }),
       kind: 'listing',
       origin: 'crawler',
       reasonClass: 'other',
       httpStatus: 400,
       message: 'the store answered 400 to a recent list page',
     });
-    return { kind: 'stopped', reason: 'failed' };
   };
 
   const enqueueItem = async (st: StoreState, collectUrl: string, itemId: string, priority?: 'COLD'): Promise<PostOutcome> => {
@@ -1323,6 +1327,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
     for (let page = 1; page <= config.recentMaxPages; page++) {
       const out = await fetchPage(st, page, 'recent');
       if (out.kind !== 'page') return;
+      if (out.pageCap) return refuseRecentPageCap(st, page);
       st.summary.pagesFetched++;
       st.summary.recentPages++;
       st.deepestRecentPage = page;

@@ -4,7 +4,7 @@
  * HTTP: 200 `{ siteId, page, url, items:[{itemId,url?,collectUrl?}], collectUrls, hasMore, nextPage?,
  * count }` · 400 bad input · 422 `unsupported` (no listing axis / parser) · 503 `cooldown` with
  * `Retry-After` (the host is cooling from a CF challenge) · 502 `catalog failed`. Never a 500. Injected.
- * `known=1` says the caller already knows items of the store: an empty first page is then a 502. A 502 with
+ * The request header `x-known-items: 1` says the caller already knows items of the store: an empty first page is then a 502. A 502 with
  * `reported: true` has its failure row written. `pageCap: true` on a 200 = the store answered 400 past its
  * last page.
  *
@@ -181,13 +181,8 @@ export function createCatalogRoute(catalog: Catalog): Router {
         return;
       }
     }
-    const known = req.query.known;
-    if (known !== undefined && known !== '1') {
-      res.status(400).json({ error: "query parameter 'known' must be '1' when present" });
-      return;
-    }
     try {
-      const result = await (known === '1' ? catalog.catalog(store, page, { known: true }) : catalog.catalog(store, page));
+      const result = await (req.get('x-known-items') === '1' ? catalog.catalog(store, page, { known: true }) : catalog.catalog(store, page));
       switch (result.status) {
         case 'ok': {
           const { status: _status, ...body } = result;

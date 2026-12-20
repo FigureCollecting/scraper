@@ -84,8 +84,9 @@ async function pass(e: ReturnType<typeof engine>, ledger: Ledger | undefined, ov
   const asked: string[] = [];
   const fetch: FetchLike = async (url, init) => {
     if (init?.method === 'POST') return { ok: true, status: 202, json: async () => ({ success: true }), text: async () => '' };
-    asked.push(url.replace('http://scraper.test', ''));
-    const res = await request(e.app).get(url.replace('http://scraper.test', ''));
+    const path = url.replace('http://scraper.test', '');
+    asked.push(`${path}${init?.headers?.['x-known-items'] === '1' ? ' (known)' : ''}`);
+    const res = await request(e.app).get(path).set(init?.headers ?? {});
     return { ok: res.status < 300, status: res.status, json: async () => res.body, text: async () => res.text };
   };
   const run = async () => {
@@ -169,12 +170,36 @@ describe('a refused listing is an error, never nothing new', () => {
   });
 });
 
+describe('the answers the gate already refused now leave a row too', () => {
+  const CLOUDFLARE = '<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={}</script></body></html>';
+  const GATED = { ...JSON_STORE, searchFetch: { transport: 'http', access: 'cloudflare' } };
+
+  it.each<[string, Answer | string, string, string]>([
+    ['a Cloudflare page', { status: 403, body: CLOUDFLARE }, 'challenge', 'challenge page'],
+    ['a bare body that is a Cloudflare page', CLOUDFLARE, 'challenge', 'challenge page'],
+    ['a gated store\'s 503', { status: 503, body: 'busy' }, 'http_5xx', 'gate failure via http transport: HTTP 503'],
+    ['a gated store\'s empty 200', { status: 200, body: '' }, 'other', 'gate failure via http transport: HTTP 200 with an empty body'],
+  ])('%s', async (_name, answer, reasonClass, reason) => {
+    const e = engine(() => answer, { caps: GATED });
+    expect(await e.catalog.catalog('shop', 1)).toEqual({ status: 'failed', siteId: 'shop', reason, reported: true });
+    expect(e.rows).toMatchObject([{ kind: 'listing', reasonClass }]);
+  });
+
+  it('a 429 of a SCRAPE_HOST_PAUSE host', async () => {
+    process.env.SCRAPE_HOST_PAUSE = HOST;
+    const e = engine(() => ({ status: 429, body: 'slow down' }));
+    expect(await e.catalog.catalog('shop', 1)).toMatchObject({ reason: 'store answered 429', reported: true });
+    expect(e.rows).toMatchObject([{ reasonClass: 'http_429', httpStatus: 429 }]);
+    delete process.env.SCRAPE_HOST_PAUSE;
+  });
+});
+
 describe('an empty page 1', () => {
   it('of a store whose ledger knows items is an error with a row', async () => {
     const e = engine(() => EMPTY);
     const p = await pass(e, knowing(1, 2));
     expect(await p.run()).toMatchObject({ errors: 1, pagesFetched: 0, recentNew: 0 });
-    expect(p.asked).toEqual(['/catalog?store=shop&page=1&known=1']);
+    expect(p.asked).toEqual(['/catalog?store=shop&page=1 (known)']);
     expect(e.rows).toMatchObject([{ kind: 'listing', reasonClass: 'parse', httpStatus: 200, message: expect.stringMatching(/^listing empty for a store with known items/) }]);
     expect(p.crawlerRows).toEqual([]);
   });
@@ -194,8 +219,8 @@ describe('an empty page 1', () => {
     expect(p.asked[1]).toBe('/catalog?store=shop&page=2');
   });
 
-  it('the route refuses any other value of `known`', async () => {
-    expect((await request(engine(() => EMPTY).app).get('/catalog?store=shop&page=1&known=yes')).status).toBe(400);
+  it('a caller that does not say it knows items gets the empty page, as before', async () => {
+    expect((await request(engine(() => EMPTY).app).get('/catalog?store=shop&page=1')).body).toMatchObject({ count: 0, hasMore: false });
   });
 });
 
