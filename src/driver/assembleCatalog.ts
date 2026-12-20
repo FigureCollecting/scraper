@@ -641,10 +641,19 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         }
         const firstPage = pageNo === (byListing.pageStart ?? 1);
         if (upstream !== undefined && upstream >= 400) {
-          // THE PAGE CAP: a storefront answers 400 to a page past its cap, which is how the backfill of a large
-          // catalogue ends (the crawler confirms an end on a second run). Never page 1.
-          if (upstream !== 400 || firstPage) return refused(`store answered ${upstream}`, listingReasonClass(upstream));
-          return { status: 'ok', siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0, pageCap: true };
+          // Two answers past the first page END the list instead (the crawler confirms an end on a second run):
+          // a 404, and THE PAGE CAP, a 400 whose body the store's own parser accepts as its end.
+          const end = { status: 'ok' as const, siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0 };
+          if (upstream === 404 && !firstPage) {
+            // eslint-disable-next-line no-console
+            console.log(`[catalog] ${sanitizeForLog(host)} page ${pageNo} answered 404: past the last page, the list ends here`);
+            return end;
+          }
+          if (upstream === 400 && !firstPage) {
+            const isPageCap = await Promise.resolve().then(() => ruleset.extractListing!(body, url)).then(() => true, () => false);
+            if (isPageCap) return { ...end, pageCap: true };
+          }
+          return refused(`store answered ${upstream}`, listingReasonClass(upstream));
         }
         if (isNotTheJsonAskedFor(url, body)) return refused('listing body is not JSON', 'parse');
         // A clean page inside an OPEN window (opened while this fetch was in flight) is not FRESH either.
