@@ -1,6 +1,7 @@
 /**
- * readerTrial — one request of the reader trial: which honest client do the two stores serve without their
- * browser check? It measures only. It never completes, clicks, solves or retries a check.
+ * readerTrial — one request of the reader trial: which of three readers do the two stores serve without their
+ * browser check? A and N are what they say they are. B is today's reader, which presents itself as Chrome, kept
+ * as the baseline. It measures only. It never completes, clicks, solves or retries a check.
  *
  * One process starts one request, or refuses. Exit codes: 0 sent and recorded, 1 the self-test failed, 2 refused
  * (nothing was sent), 3 sent but the result could not be recorded (it then counts as a check).

@@ -2,7 +2,8 @@
  * trialCells — the three readers of the trial. Each starts ONE request and gives back the first answer.
  *   A: the image's Chrome, scripts off, without the two launch settings that hide its automation mark.
  *   N: a plain client under its own generic name, with no header a browser would send.
- *   B: today's reader (impit, chrome151 profile) in a fresh process, with no cookies and no redirects.
+ *   B: today's reader (impit, chrome151 profile: it presents itself as Chrome), the baseline, in a fresh process,
+ *      with no cookies and no redirects.
  * Nothing here retries. What a library repeats by itself on one load (a refused HTTP/2 stream, a 421) is accepted.
  */
 import http from 'node:http';
