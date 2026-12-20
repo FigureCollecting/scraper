@@ -43,6 +43,7 @@ import { resolvePrime } from '../sessionPrime.js';
 import { isCloudflareChallenge } from './challengeDetect.js';
 import { getCfCookieStore, type CfCookieSource } from '../cookieJar.js';
 import type { BlockSignals } from '../blockSignals.js';
+import { formatRefusal, type RefusalFacts, type RefusalHeaders } from '../refusalFacts.js';
 
 /**
  * What a non-browser lane answers with. A transport may return the BARE BODY (every fetcher written
@@ -57,6 +58,8 @@ export interface FetchBodyDetail extends BlockSignals {
   status?: number;
   /** The URL the body actually came from, after redirects. */
   finalUrl?: string;
+  /** The header facts that tell who refused a fetch (refusalFacts), when the lane read any. */
+  refusal?: RefusalHeaders;
 }
 
 /** Either transport answer: the bare body, or the body plus what the lane observed about it. */
@@ -72,9 +75,11 @@ export function detailOf(outcome: FetchBodyOutcome): FetchBodyDetail {
  * observed it: a status a real response can carry (100-599, never a defensive read's 0 / NaN /
  * sentinel) and a non-empty final URL. Absent beats fabricated — the record gate reads absence as
  * "nothing known", never as 200, and the ledger echoes what is here verbatim. The two block-signal
- * headers pass through as the lane read them (blockSignals).
+ * headers pass through as the lane read them (blockSignals), and so do the refusal header facts.
  */
-function metaFields(detail: { status?: number; finalUrl?: string } & BlockSignals): Pick<CapturingFetchResult, 'status' | 'finalUrl' | 'retryAfter' | 'mitigated'> {
+function metaFields(
+  detail: { status?: number; finalUrl?: string; refusal?: RefusalHeaders } & BlockSignals,
+): Pick<CapturingFetchResult, 'status' | 'finalUrl' | 'retryAfter' | 'mitigated' | 'refusal'> {
   const status =
     typeof detail.status === 'number' && Number.isInteger(detail.status) && detail.status >= 100 && detail.status <= 599
       ? detail.status
@@ -85,6 +90,7 @@ function metaFields(detail: { status?: number; finalUrl?: string } & BlockSignal
     ...(finalUrl !== undefined ? { finalUrl } : {}),
     ...(detail.retryAfter !== undefined ? { retryAfter: detail.retryAfter } : {}),
     ...(detail.mitigated !== undefined ? { mitigated: detail.mitigated } : {}),
+    ...(detail.refusal !== undefined ? { refusal: detail.refusal } : {}),
   };
 }
 
@@ -119,6 +125,8 @@ export interface CapturingFetchResult extends BlockSignals {
    * (an item URL that lands on the store's front page carries a 200 and no record).
    */
   finalUrl?: string;
+  /** The header facts that tell who refused a fetch, when the lane read any (refusalFacts). */
+  refusal?: RefusalHeaders;
 }
 
 /**
@@ -135,15 +143,19 @@ export class ChallengePageError extends Error {
   readonly url: string;
   readonly transport: string;
   readonly warnings: string[];
-  constructor(url: string, transport: string, warnings: string[] = []) {
+  /** Who refused, and the facts that say so (refusalFacts), when the queue had the page to read. */
+  readonly refusal: RefusalFacts | undefined;
+  constructor(url: string, transport: string, warnings: string[] = [], refusal?: RefusalFacts) {
     const tail = warnings.length
       ? ` server warnings: ${warnings.map(sanitizeForLog).join(' | ')}`
       : '';
-    super(`Cloudflare challenge page received for ${sanitizeForLog(url)} via ${transport} transport.${tail}`);
+    const facts = refusal !== undefined ? ` (${formatRefusal(refusal)})` : '';
+    super(`Cloudflare challenge page received for ${sanitizeForLog(url)} via ${transport} transport${facts}.${tail}`);
     this.name = 'ChallengePageError';
     this.url = url;
     this.transport = transport;
     this.warnings = warnings;
+    this.refusal = refusal;
   }
 }
 

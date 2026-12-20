@@ -25,8 +25,9 @@ import { getSessionManager, resetSessionManager, SessionManager, SessionPausedEv
 import { notifyItemFailed } from './webhookClient.js';
 import { enrichmentLogger } from '../utils/logger.js';
 import { createScrapingService } from './engineServices/scrapingService.js';
-import { createCapturingFetch, laneOf, ChallengePageError, FetchHeadersUnsupportedError, FetchMethodUnsupportedError, type CapturingFetch, type CapturingFetchTransports } from './engineServices/capturingFetch.js';
+import { createCapturingFetch, laneOf, ChallengePageError, FetchHeadersUnsupportedError, FetchMethodUnsupportedError, type CapturingFetch, type CapturingFetchResult, type CapturingFetchTransports } from './engineServices/capturingFetch.js';
 import { evaluateRecordFetch, RecordFetchStatusError } from './recordFetchGate.js';
+import { messageWithoutRefusal, refusalFactsOf, refusalLogLine } from './refusalFacts.js';
 import { nameLiftedFromChallenge, tallyCapturingFetch, tallyPageFetcher, type FollowUpTally } from './challengeRecovery.js';
 import { observeMfcItemFetch } from './sessionCanary.js';
 import { getChallengeCooldown, ChallengeCooldownError, normalizeHost, type ChallengeCooldown } from './challengeCooldown.js';
@@ -524,6 +525,16 @@ function resolveHostHardFloorMs(): number {
 // ============================================================================
 // Error Classification
 // ============================================================================
+
+/**
+ * The ChallengePageError for a challenge-flagged page, carrying WHO refused it (refusalFacts), with
+ * its one [REFUSAL] log line. Only the message and the log grow: the class, and so its routing, is the same.
+ */
+function challengeRefused(url: string, lane: string, page: CapturingFetchResult, warnings: string[] = []): ChallengePageError {
+  const refusal = refusalFactsOf(page);
+  console.warn(refusalLogLine({ url, transport: lane, ...(page.status !== undefined ? { status: page.status } : {}), path: 'challenge' }, refusal));
+  return new ChallengePageError(url, lane, warnings, refusal);
+}
 
 function classifyError(error: Error | string): ErrorType {
   // Class-based classification wins over any substring match: a typed engine error's taxonomy must
@@ -2374,7 +2385,7 @@ export class ScrapeQueue {
     // A bot check on a pause host has already opened the stop (decidePause). The figure fails here, before
     // its ruleset could send a follow-up to the host that just refused us.
     if (verdict === 'challenge' && host !== undefined && hostPause().covers(host)) {
-      throw new ChallengePageError(item.url, laneOf(searchFetch), []);
+      throw challengeRefused(item.url, laneOf(searchFetch), page);
     }
     // STATUS GATE (R1) — what the STORE said, before the ruleset is asked to lift anything. Every
     // lane now surfaces {status, finalUrl}, so a 404/410 (the item is gone), a 403/429/5xx (the door
@@ -2396,6 +2407,9 @@ export class ScrapeQueue {
       }
       if (statusFailure) {
         console.warn(`[FETCH] ${sanitizeForLog(statusFailure.message)}`);
+        if (statusFailure.refusal !== undefined) {
+          console.warn(refusalLogLine({ url: item.url, transport: statusFailure.transport, status: statusFailure.status, path: 'status' }, statusFailure.refusal));
+        }
         throw statusFailure;
       }
     }
@@ -2459,7 +2473,7 @@ export class ScrapeQueue {
         console.error(
           `[SCRAPE QUEUE] Extraction failed on a challenge page for ${sanitizeForLog(item.url)} (ruleset ${ruleset.siteId}@${ruleset.version}) — one-shot fail, host cooldown opened`
         );
-        throw new ChallengePageError(item.url, page.transport ?? 'unknown', []);
+        throw challengeRefused(item.url, page.transport ?? 'unknown', page);
       }
       throw error instanceof Error ? error : new Error(String(error));
     }
@@ -2488,7 +2502,7 @@ export class ScrapeQueue {
             ? `'${lifted}' is the challenge page's own headline — nothing emitted`
             : 'no follow-up fetch recovered it — nothing emitted, host cooldown opened')
       );
-      throw new ChallengePageError(item.url, lane, []);
+      throw challengeRefused(item.url, lane, page);
     }
 
     // IMAGE CAPTURE (capture-only): the extraction succeeded, so the store's own plates are now
@@ -2538,7 +2552,7 @@ export class ScrapeQueue {
               // store has cookies for is marked, once.
               markStaleIfStored(this.getCfCookieStoreRef(), item.url, host, lane, reason);
             }
-            throw new ChallengePageError(item.url, lane, stats.warnings ?? []);
+            throw challengeRefused(item.url, lane, page, stats.warnings ?? []);
           }
           throw new EmptyIngestRecordError(record.source.site, record.source.itemId, stats.warnings ?? []);
         }
@@ -3050,7 +3064,8 @@ export class ScrapeQueue {
       if (this.pace().isPacedFigure(item.url)) this.pace().noteRefusal(this.hostOf(item.url) as string);
 
       // Log rate limit event for rate-limit analysis
-      const isCloudflare = error.message.toLowerCase().includes('cloudflare');
+      // Read without the refusal facts: a `server=cloudflare` fact must not turn a plain 429 into a CF block here.
+      const isCloudflare = messageWithoutRefusal(error).toLowerCase().includes('cloudflare');
       enrichmentLogger.rateLimited(item.mfcId, item.sessionId, isCloudflare);
 
       // Also notify session manager for Cloudflare tracking

@@ -689,6 +689,18 @@ describe('createCapturingFetch — response metadata (status / finalUrl)', () =>
     await expect(fetch('https://json.example.test/item/1', { transport: 'http' })).resolves.toEqual({ html: 'ok' });
   });
 
+  it.each(['http', 'impersonate'] as const)('passes the %s lane\'s refusal header facts through (DENY-WHY)', async (transport) => {
+    const refusal = { server: 'cloudflare', cfRay: true as const, contentType: 'text/html', vendorHeaders: ['x-shopify-stage'] };
+    const t = detailTransports({ body: '<html>no</html>', status: 403, refusal } as { body: string; status: number });
+    const fetch = createCapturingFetch(t, new CollectingCaptureSink());
+
+    await expect(fetch('https://store.example.test/products/a.js', { transport })).resolves.toEqual({
+      html: '<html>no</html>',
+      status: 403,
+      refusal,
+    });
+  });
+
   it('carries the status ALONGSIDE a challenge flag (a 403 interstitial is both)', async () => {
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     const challenge = fixture('cf-block-1020-amiami.html');

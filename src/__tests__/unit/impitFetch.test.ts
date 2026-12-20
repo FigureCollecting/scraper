@@ -737,6 +737,27 @@ describe('createImpitFetchDetailed — status + final URL off the same impit res
     });
   });
 
+  it('carries the refusal header facts of a 403 (DENY-WHY): server, cf-ray presence, media type, vendor names; never a value', async () => {
+    const fake = (_browser: string): ImpitLike => ({
+      fetch: async () => ({
+        text: async () => '<html>Access denied</html>',
+        status: 403,
+        url: 'https://x.test/products/a.js',
+        headers: new Headers({
+          server: 'cloudflare',
+          'cf-ray': '8f00aa11bb22cc33-ORD',
+          'content-type': 'text/html; charset=utf-8',
+          'x-sorting-hat-shopid': '55512345',
+          'set-cookie': '_secure_session=PLANTED; Path=/',
+        }),
+      }),
+    });
+
+    const detail = await createImpitFetchDetailed(fake)('https://x.test/products/a.js');
+    expect(detail.refusal).toEqual({ server: 'cloudflare', cfRay: true, contentType: 'text/html', vendorHeaders: ['x-sorting-hat-shopid'] });
+    expect(JSON.stringify(detail.refusal)).not.toMatch(/PLANTED|55512345|8f00aa11/);
+  });
+
   it('omits what an impit build did not expose (a bare { text() } response)', async () => {
     const fake = (_browser: string): ImpitLike => ({ fetch: async () => ({ text: async () => 'ok' }) });
 
