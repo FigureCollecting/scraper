@@ -208,8 +208,45 @@ describe('what an answer means', () => {
   const json = (attribute: string, data: unknown) => `<script type="application/json" ${attribute}>${JSON.stringify(data)}</script>`;
   const main = (handle: string) => json('data-product-json', { id: 1, handle, variants: [] });
   const related = (handle: string) => json('data-related-products', [{ id: 2, handle }]);
+  const nameless = ld({ '@type': 'Product', name: 'x' });
+
+  /** Every combination: "served" only where every proof holds, and a sign of refusal always wins. */
+  const SIGNS = {
+    none: ['', []],
+    'the check': ['<title>Verify your browser</title><h1>Quick security check</h1><script id="challenge-data"></script><script id="challenge-worker"></script>', []],
+    'a Cloudflare challenge': ['<title>Just a moment...</title><script>window._cf_chl_opt={}</script>', []],
+    'a Cloudflare block': ['<title>Attention Required! | Cloudflare</title>', []],
+    "Cloudflare's mark": ['', [['cf-mitigated', 'challenge']]],
+  } as const;
+  const DATA = { none: '', 'ours in the data': ld(product('some-figure')), 'ours in the JSON': main('some-figure'), 'another in the data': ld(product('other')), 'another in the JSON': main('other') } as const;
+  const CANONICAL = { none: '', ours: canonical(SOLARIS), other: canonical(`${SOLARIS}-2`) } as const;
+  const keys = <T extends object>(of: T) => Object.keys(of) as (keyof T)[];
+  const table = keys(SIGNS).flatMap(sign => keys(CANONICAL).flatMap(link => keys(DATA).flatMap(data => [200, 403, 430].map(status => ({ sign, link, data, status })))));
+  it.each(table)('sign $sign, canonical $link, product $data, status $status', ({ sign, link, data, status }) => {
+    const got = answer({ status, headers: SIGNS[sign][1].map(([name, value]): [string, string] => [name, value]), body: `<html>${SIGNS[sign][0]}${CANONICAL[link]}${DATA[data]}</html>` });
+    const ours = link === 'ours' ? data !== 'none' : link === 'none' && data.startsWith('ours');
+    const outcome = judge('solaris', SOLARIS, got);
+    expect(outcome).toBe(sign === 'the check' ? 'check' : sign === 'none' && status === 200 && ours ? 'served' : 'other');
+    expect(isRefusal(outcome, got)).toBe(sign !== 'none' || status !== 200);
+  });
+  it('the table holds exactly 6 served combinations of 225', () => {
+    expect(table).toHaveLength(225);
+    expect(table.filter(({ sign, link, data, status }) => sign === 'none' && status === 200 && (link === 'ours' ? data !== 'none' : link === 'none' && data.startsWith('ours')))).toHaveLength(6);
+  });
+
+  it('a page cut after its product data is the product, one cut inside it is not', () => {
+    const whole = `<html>${canonical(SOLARIS)}${main('some-figure')}`;
+    expect(judge('solaris', SOLARIS, answer({ body: whole, cut: true }))).toBe('served');
+    expect(judge('solaris', SOLARIS, answer({ body: whole.slice(0, -20), cut: true }))).toBe('other');
+  });
+  it('sentai: the product under a sign of refusal is not served', () => {
+    const got = answer({ headers: [['cf-mitigated', 'challenge']] });
+    expect(judge('sentai', SENTAI, got)).toBe('other');
+    expect(isRefusal('other', got)).toBe(true);
+  });
+
   it.each([
-    ['a canonical address', canonical(SOLARIS)], ['a canonical address without its host', canonical('/products/some-figure')],
+    ['a canonical address beside a product without one', canonical(SOLARIS) + nameless], ['a canonical address without its host', canonical('/products/some-figure') + nameless],
     ['the type as a list', ld(product('some-figure', { '@type': ['Product'] }))], ['the type as an address', ld(product('some-figure', { '@type': 'https://schema.org/Product' }))],
     ['an address with a variant', ld(product('some-figure', { url: `${SOLARIS}?variant=1` }))], ['a graph', ld({ '@graph': [{ '@type': 'BreadcrumbList' }, product('some-figure')] })],
     ['a line break inside the data', ld(product('some-figure', { name: 'X' })).replace('X', 'a\nb')],
@@ -229,12 +266,14 @@ describe('what an answer means', () => {
     ['a list in the place of the main product JSON', json('data-product-json', [{ handle: 'some-figure' }, { handle: 'other' }])],
     ['another canonical address with ours in a product JSON', canonical(`${SOLARIS}-2`) + main('some-figure')], ['another product by its data with ours in a product JSON', ld(product('other')) + main('some-figure')],
     ['a longer handle', main('some-figure-2')],
+    ['a canonical address alone', canonical(SOLARIS)], ['a canonical address with a list', canonical(SOLARIS) + ld({ '@type': 'ItemList' })],
+    ['a canonical address with a product JSON without a handle', canonical(SOLARIS) + json('data-product-json', { id: 1 })], ['a canonical address with an empty handle', canonical(SOLARIS) + main('')],
   ])('solaris: %s is not the product', (_what, body) => {
     expect(holdsProduct('solaris', SOLARIS, body)).toBe(false);
   });
 
   it.each([
-    ['the check', 403, CHECK_BUTTON, true], ['the check with 200', 200, CHECK_BUTTON, true], ['a plain 401', 401, '', true], ['a plain 403', 403, 'Forbidden', true], ['a plain 429', 429, '', true], ['a plain 503', 503, '', true],
+    ['the check', 403, CHECK_BUTTON, true], ['the check with 200', 200, CHECK_BUTTON, true], ['a plain 401', 401, '', true], ['a plain 403', 403, 'Forbidden', true], ['a plain 429', 429, '', true], ['a plain 503', 503, '', true], ['a plain 430', 430, '', true],
     ['a Cloudflare challenge with 200', 200, '<title>Just a moment...</title>', true], ['a Cloudflare block', 200, '<title>Attention Required! | Cloudflare</title>', true],
     ['the product', 200, PRODUCT_JS, false], ['a 404', 404, '', false], ['a 500', 500, '', false], ['a redirect', 302, '', false],
   ])('%s (%d) counts as a refusal or not', (_what, status, body, refused) => {
@@ -242,7 +281,9 @@ describe('what an answer means', () => {
   });
   it("Cloudflare's own mark in the headers is a refusal, and no answer is none", () => {
     expect(isRefusal('other', answer({ body: '', headers: [['CF-Mitigated', 'challenge']] }))).toBe(true);
-    expect(isRefusal('other', { headers: [], body: '', http: 'unknown', client: { seen: 'sent' }, failure: 'timeout' })).toBe(false);
+    for (const headers of [[], [['cf-mitigated', 'challenge']]] as [string, string][][]) {
+      expect(isRefusal('other', { headers, body: '', http: 'unknown', client: { seen: 'sent' }, failure: 'timeout' })).toBe(false);
+    }
   });
 });
 
@@ -256,7 +297,7 @@ describe('the line', () => {
       headers: [['Server', 'cloudflare'], ['CF-Ray', 'abc'], ['Set-Cookie', '_shopify_y=1; path=/'], ['Set-Cookie', 'cart=2'], ['Server-Timing', 'asn;desc="64500", conn_type;desc="Hosting", edge'], ['Content-Type', 'text/html; charset=utf-8']],
     }), true));
     expect(line).toMatchObject({
-      status: 302, redirect: true, http: '2', size: '1-4k', network: 'hosting', metrics: ['asn=(odd)', 'conn_type=hosting', 'edge'], earlyHints: true, refused: false, cut: 'unknown',
+      status: 302, redirect: true, http: '2', size: '1-4k', network: 'hosting', metrics: ['(odd)', 'asn=(odd)', 'conn_type=hosting'], earlyHints: true, refused: false, cut: 'unknown',
       headerNames: ['cf-ray', 'content-type', 'server', 'server-timing', 'set-cookie'], cookieNames: ['_shopify_y', 'cart'],
     });
     expect(line.facts).toMatch(/server=cloudflare .*cfRay=yes ctype=text\/html/);
@@ -279,10 +320,24 @@ describe('the line', () => {
   const timing = (value: string) => { const { network, metrics } = JSON.parse(reportLine(want, 'other', answer({ headers: [['server-timing', value]] }), true)); return [network, ...metrics]; };
   it.each([
     ['net;desc="AS, 64500, US"', ['-', 'net=(odd)']], ['net;desc="64500, EXAMPLE-HOST-AS, US"', ['-', 'net=(odd)']], ['ip;desc="a, 203.0.113.7, b"', ['-', 'ip=(odd)']],
-    ['net;desc="hosting, 64500"', ['-', 'net=(odd)']], ['net;desc="hosting" 64500', ['-', 'net=(odd)']], ['net;desc="AS, 64500, US', ['-', 'net=(odd)']], ['net;desc="a\\", 64500, b"', ['-', 'net=(odd)']], ['net;desc="a, 64500\\', ['-', 'net=(odd)']],
-    ["net;desc='a, 64500, b'", ['-', '(odd)', 'net=(odd)']], ['64500;desc="hosting"', ['hosting', '(odd)=hosting']], ['net;desc=hosting;dur=1, db;dur=2', ['hosting', 'db', 'net=hosting']],
+    ['net;desc="hosting, 64500"', ['-', 'net=(odd)']], ['net;desc="a\\", 64500, b"', ['-', 'net=(odd)']],
+    ['64500;desc="hosting"', ['hosting', '(odd)=hosting']], ['net;desc=hosting;dur=1, db;dur=2', ['hosting', 'db', 'net=hosting']], ['net ; DESC = "Hosting" ,\tdb;dur=2', ['hosting', 'db', 'net=hosting']],
+    ['net;dur=1;desc=hosting;desc=isp', ['hosting', 'net=hosting']], ['a;dur=1\nnet;desc="hosting"', ['hosting', 'a', 'net=hosting']], ['', ['-']],
+    // Valid by the grammar, so a name without any parameter is masked: it can be the rest of an unquoted text.
+    ['net;desc=1, EXAMPLE-HOST, US', ['-', '(odd)', 'net=(odd)']], ["net;desc='a, EXAMPLE-HOST, b'", ['-', '(odd)', 'net=(odd)']],
+    // One part that does not fit, and nothing is printed, not even from the parts that do.
+    ...['net;desc="hosting" 64500', 'net;desc="AS, 64500, US', 'net;desc="a, 64500\\', 'db;desc=hosting, net;desc=a b', 'net;desc', 'net;desc=', 'net;=hosting', ';desc=hosting', 'net;desc=hosting,', 'net;desc=hosting,,db;dur=1', 'net;desc=hosting;', 'n@t;desc=hosting']
+      .map((value): [string, string[]] => [value, ['-', '(unparsed)']]),
   ])('%s prints no number, owner or address', (value, shown) => {
     expect(timing(value)).toEqual(shown);
+  });
+
+  it('one timing header that does not parse silences the others too, and hostile ones are read in a moment', () => {
+    const both = reportLine(want, 'other', answer({ headers: [['server-timing', 'net;desc=hosting'], ['server-timing', 'x y']] }), true);
+    expect(JSON.parse(both)).toMatchObject({ network: '-', metrics: ['(unparsed)'] });
+    const started = Date.now();
+    for (const value of ['a;desc="x'.repeat(8000), '"\\'.repeat(20_000), `a${' '.repeat(50_000)}b`, 'a;b=c,'.repeat(10_000), `a;b="${'\\'.repeat(50_001)}`]) timing(value);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it('a name that can be a value is masked', () => {

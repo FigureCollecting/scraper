@@ -39,8 +39,8 @@ function isPage(address: unknown, url: string): boolean {
 }
 
 /**
- * Whether `body` IS the product asked for. A page that mentions it, links to it or lists it is not, and a page
- * that states no address of its own proves nothing.
+ * Whether `body` HOLDS a product and that product is the one asked for. A page that mentions it, links to it or
+ * lists it does not. An address alone proves nothing: an error page drawn by the shop's template has one too.
  */
 export function holdsProduct(store: TrialStore, url: string, body: string): boolean {
   if (store === 'sentai') {
@@ -53,30 +53,37 @@ export function holdsProduct(store: TrialStore, url: string, body: string): bool
     }
   }
   const $ = load(body);
-  const canonical = $('link[rel="canonical" i]').attr('href');
-  if (canonical) return isPage(canonical, url);
-  // Without one: the address of its Product data and the handle of its main product JSON. All that is stated must
-  // agree, so a product shown below another one never counts as the page's own.
   const products = $('script[type="application/ld+json" i]').toArray().flatMap(el => statedObjects($(el).text())).filter(isProduct);
+  const handles = $('script[data-product-json]').toArray().flatMap(el => statedObjects($(el).text())).map(product => product.handle)
+    .filter((handle): handle is string => typeof handle === 'string' && handle !== '');
+  if (products.length + handles.length === 0) return false;
+  // Which product it is: the canonical address decides. Without one, all that the products state must agree, so a
+  // product shown below another one never counts as the page's own.
+  const canonical = $('link[rel="canonical" i]').attr('href');
   const addresses = products.flatMap(product => [product.url ?? product['@id'] ?? []].flat());
-  const handles = $('script[data-product-json]').toArray().flatMap(el => statedObjects($(el).text())).map(product => `/products/${String(product.handle)}`);
-  const stated = [...addresses, ...handles];
+  const stated = canonical ? [canonical] : [...addresses, ...handles.map(handle => `/products/${handle}`)];
   return stated.length > 0 && stated.every(address => isPage(address, url));
 }
 
+/** Shopify's own status for a client it blocks. Counted here only: the crawler's list is not this tool's to change. */
+const SHOPIFY_BLOCKED = 430;
+
+/** A sign that the answer turned the reader away: a refusing status, or a Cloudflare challenge or block. */
+function turnedAway({ status, body, headers }: Answer): boolean {
+  return isRefusalStatus(status) || status === SHOPIFY_BLOCKED || isCloudflareChallenge(body)
+    || headers.some(([name, value]) => name.toLowerCase() === 'cf-mitigated' && saysBotCheck(value));
+}
+
+/** Refusals are judged first and always win. "Served" needs every proof, and everything else is "other". */
 export function judge(store: TrialStore, url: string, answer: Answer): TrialOutcome {
   if (isBrowserCheck(answer.body)) return 'check';
+  if (turnedAway(answer)) return 'other';
   return answer.status === 200 && holdsProduct(store, url, answer.body) ? 'served' : 'other';
 }
 
-/**
- * Whether the answer turned the reader away, for the stop rule: the stores' check, any Cloudflare challenge or
- * block, or a refusing status without the product.
- */
-export function isRefusal(outcome: TrialOutcome, { status, body, headers }: Answer): boolean {
-  if (status === undefined || outcome === 'served') return false;
-  return outcome === 'check' || isRefusalStatus(status) || isCloudflareChallenge(body)
-    || headers.some(([name, value]) => name.toLowerCase() === 'cf-mitigated' && saysBotCheck(value));
+/** Whether the answer counts for the stop rule: the stores' check, or any other sign of refusal. */
+export function isRefusal(outcome: TrialOutcome, answer: Answer): boolean {
+  return answer.status !== undefined && (outcome === 'check' || turnedAway(answer));
 }
 
 const MAX_NAMES = 60;
@@ -98,24 +105,53 @@ const NETWORK_WORDS = ['hosting', 'datacenter', 'business', 'residential', 'isp'
 const ODD = '(odd)';
 const valuesOf = (headers: Answer['headers'], wanted: string): string[] => headers.filter(([name]) => name.toLowerCase() === wanted).map(([, value]) => value);
 
-/** The entries of a list header. A comma inside quotes is text, and a quote that never closes takes the rest. */
-const entriesOf = (value: string): string[] => value.match(/(?:"(?:\\.|[^"\\])*(?:"|\\?$)|[^,"])+/g) ?? [];
+interface Metric { name: string; params: number; desc?: string }
+const TOKEN = "[!#$%&'*+.^_`|~0-9A-Za-z-]+";
+
+/** A server-timing value by the header's grammar, or undefined when any part of it does not fit. */
+function metricsOf(value: string): Metric[] | undefined {
+  const nameAt = new RegExp(`[ \\t]*(${TOKEN})`, 'y');
+  const paramAt = new RegExp(`[ \\t]*;[ \\t]*(${TOKEN})[ \\t]*=[ \\t]*(?:(${TOKEN})|"((?:[^"\\\\]|\\\\.)*)")`, 'y');
+  const endAt = /[ \t]*(,|$)/y;
+  const metrics: Metric[] = [];
+  let at = 0;
+  const next = (pattern: RegExp): RegExpExecArray | null => {
+    pattern.lastIndex = at;
+    const match = pattern.exec(value);
+    if (match) at = pattern.lastIndex;
+    return match;
+  };
+  for (;;) {
+    const name = next(nameAt)?.[1];
+    if (name === undefined) return undefined;
+    const metric: Metric = { name, params: 0 };
+    for (let param = next(paramAt); param; param = next(paramAt)) {
+      metric.params += 1;
+      if (param[1].toLowerCase() === 'desc') metric.desc ??= param[2] ?? param[3];
+    }
+    metrics.push(metric);
+    const end = next(endAt)?.[1];
+    if (end === undefined) return undefined;
+    if (end === '') return metrics;
+  }
+}
 
 /**
- * The network type the edge reports, as one known word. Each metric shows its name and, when it has a text, the
- * text only if ALL of it is a known word: it can hold the network's number, its owner or an address.
+ * The network type the edge reports, as one known word. All or nothing: a header that does not parse whole prints
+ * no name at all. Each metric shows its name and, when it has a text, the text only if ALL of it is a known word:
+ * it can hold the network's number, its owner or an address. A name without any parameter is masked, because
+ * `desc=1, OWNER, US` is valid and makes the rest of an unquoted text look like names.
  */
 function edgeReport(headers: Answer['headers']): { network: string; metrics: string[] } {
-  const metrics = valuesOf(headers, 'server-timing').flatMap(entriesOf).filter(entry => entry.trim() !== '').map(entry => {
-    const name = entry.split(';')[0].trim();
-    const text = /;\s*desc\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^\s;"]*))\s*(?:;|$)/i.exec(entry);
-    const word = (text?.[1] ?? text?.[2] ?? '').trim().toLowerCase();
-    const shown = NETWORK_WORDS.includes(word) ? word : ODD;
-    return { word: shown, line: `${/^[a-z]/i.test(name) ? safeName(name) : ODD}${/;\s*desc\s*=/i.test(entry) ? `=${shown}` : ''}` };
-  });
+  const value = valuesOf(headers, 'server-timing').flatMap(line => line.split('\n')).join(',');
+  const metrics = value.trim() === '' ? [] : metricsOf(value);
+  if (metrics === undefined) return { network: '-', metrics: ['(unparsed)'] };
+  const wordOf = ({ desc }: Metric): string | undefined => NETWORK_WORDS.find(word => word === desc?.trim().toLowerCase());
+  const lineOf = (metric: Metric): string =>
+    `${metric.params > 0 && /^[a-z]/i.test(metric.name) ? safeName(metric.name) : ODD}${metric.desc === undefined ? '' : `=${wordOf(metric) ?? ODD}`}`;
   return {
-    network: metrics.find(metric => metric.word !== ODD)?.word ?? '-',
-    metrics: [...new Set(metrics.map(metric => metric.line))].sort().slice(0, MAX_NAMES),
+    network: metrics.map(wordOf).find(word => word !== undefined) ?? '-',
+    metrics: [...new Set(metrics.map(lineOf))].sort().slice(0, MAX_NAMES),
   };
 }
 
