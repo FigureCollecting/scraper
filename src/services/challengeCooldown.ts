@@ -445,8 +445,8 @@ export class ChallengeCooldown {
   }
 
   /**
-   * ONE FIRST after a stop (SCRAPE_HOST_PAUSE). From the stop's opening until a clean page, the host owes a
-   * trial: once the window ends, one send at a time, each one waiting for the answer of the last, until one
+   * ONE FIRST after a stop (a SCRAPE_HOST_PAUSE host, or any host that answered a browser check). From the
+   * stop's opening until a clean page, the host owes a trial: once the window ends, one send at a time, each one waiting for the answer of the last, until one
    * is clean. A fresh bot check on the trial opens the next stop, doubled by the streak as before. Saved.
    */
   requireTrial(host: string): void {
@@ -454,6 +454,11 @@ export class ChallengeCooldown {
     const known = this.trials.has(key);
     this.trials.set(key, 0);
     if (!known) this.persist((p) => p.saveTrial?.(key, true));
+  }
+
+  /** Whether `host` is under the one-first rule: a listed SCRAPE_HOST_PAUSE host, or one that owes a trial. */
+  oneFirst(host: string): boolean {
+    return hostPause().covers(host) || this.trials.has(normalizeHost(host));
   }
 
   /** Whether a trial send to `host` is out, so nothing else may go (read only). */

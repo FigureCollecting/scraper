@@ -61,7 +61,7 @@
  */
 import { getChallengeCooldown, type ChallengeCooldown } from './challengeCooldown.js';
 import { getHostClock, type HostClock, type HostClockCaller, type HostClockLatencyKind } from './hostClock.js';
-import { HostHeldError, hostPause } from './hostPause.js';
+import { HostHeldError } from './hostPause.js';
 
 /** One blocking caller's send. */
 export interface ClockedSendRequest {
@@ -98,7 +98,7 @@ export interface ClockedSendDeps {
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** The register a pause host is checked against (default: the process register). */
-  cooldown?: Pick<ChallengeCooldown, 'isOpen' | 'trialBusy' | 'claimTrial'>;
+  cooldown?: Pick<ChallengeCooldown, 'isOpen' | 'oneFirst' | 'trialBusy' | 'claimTrial'>;
 }
 
 const realSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -141,7 +141,7 @@ export async function sendOnHostClock<T>(
   // After a stop, one send at a time until a clean answer: the entry only looks, the send block claims.
   const register = (): NonNullable<ClockedSendDeps['cooldown']> => deps.cooldown ?? getChallengeCooldown();
   const held = (claim = false): boolean =>
-    hostPause().covers(host) && (register().isOpen(host) || (claim ? !register().claimTrial(host) : register().trialBusy(host)));
+    register().oneFirst(host) && (register().isOpen(host) || (claim ? !register().claimTrial(host) : register().trialBusy(host)));
   if (held()) return { sent: false, refused: false, reason: HOST_HELD };
   const awaitSent = async (sending: Promise<T>, waitedMs: number): Promise<ClockedSendResult<T>> => {
     try {

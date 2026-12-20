@@ -56,7 +56,7 @@ import { trackAnswer } from '../answerCount.js';
 import { getChallengeCooldown, type ChallengeCooldown } from '../challengeCooldown.js';
 import { getCfCookieStore, type CfCookieStoreLike } from '../cookieJar.js';
 import { decidePause, type GateOutcome } from '../gateSignal.js';
-import { isCloudflareChallenge } from './challengeDetect.js';
+import { isChallengePage } from './challengeDetect.js';
 
 /**
  * Default courtesy gap (ms) when a store profile declares no `rateLimit.baseDelayMs` — should be
@@ -136,8 +136,8 @@ function defaultSleep(ms: number): Promise<void> {
 }
 
 /** What a passed-through page navigation answered (the browser lane surfaces no header). */
-function pageOutcome(page: ScrapePageResult): Omit<GateOutcome, 'body'> {
-  return { status: page?.statusCode, challenge: isCloudflareChallenge(page?.html) };
+function pageOutcome(page: ScrapePageResult): GateOutcome {
+  return { status: page?.statusCode, body: page?.html, challenge: isChallengePage(page?.html) };
 }
 
 function notSupported(member: string): () => never {
@@ -275,7 +275,7 @@ export function buildExtractContext(options: BuildExtractContextOptions): Extrac
    * rejects with a HostClockRefusedError; any other host is sent at once, as before. Its answer is
    * counted, and a pause host's refusal closes the host (decidePause); the ruleset still gets the answer.
    */
-  const onClock = async <T>(url: string, send: () => Promise<T>, outcomeOf: (answer: T) => Omit<GateOutcome, 'body'>): Promise<T> => {
+  const onClock = async <T>(url: string, send: () => Promise<T>, outcomeOf: (answer: T) => GateOutcome): Promise<T> => {
     const host = safeHostname(url);
     if (host === undefined) return send();
     const clock = options.hostClock ?? getHostClock();
@@ -348,7 +348,7 @@ export function buildExtractContext(options: BuildExtractContextOptions): Extrac
             ...(cookies ? { cookies } : {}),
             ...(request ? { request } : {}),
           }),
-          answer => answer,
+          answer => ({ ...answer, body: answer.html }),
         );
         if (targetHost !== undefined) {
           lastFetchedAt.set(targetHost, now());

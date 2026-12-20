@@ -50,12 +50,12 @@
  *             a cut-short pass finished are kept as visited marks (ledger.recent.pagePool). The stop
  *             rules below are the same; see pooledBackfill.
  *
- * END-OF-CATALOG IS CONFIRMED, NEVER INFERRED FROM ONE PAGE. The LISTING lane is still
- * status-blind: /catalog rides the string-returning http fetch, so a Shopify page-cap
- * 400 or a transient 5xx parses as an empty listing here exactly as before. (The RECORD
- * lane no longer is — every ingest transport now surfaces {status, finalUrl} and the
- * queue's status gate fails a 404/410/403/429/5xx as the store's own answer — but that
- * says nothing about the page THIS pass just read.) So an empty / hasMore:false page
+ * END-OF-CATALOG IS CONFIRMED, NEVER INFERRED FROM ONE PAGE. /catalog fails a page the
+ * store refused (a 4xx or 5xx, a browser check, a body that is not the JSON asked for) and
+ * an empty page 1 of a store this ledger knows items of, so neither reads as "nothing new"
+ * or as an end. One 400 is an end: a storefront answers it to a page past its page cap, and
+ * a backfill reads that as an empty page (a recent read as a refusal). An empty page can
+ * still be a passing fault of the store, so an empty / hasMore:false page
  * only records an EXHAUSTION CANDIDATE at that cursor and stops the run without
  * advancing. Only when the NEXT run sees the same cursor empty again is the store
  * marked exhausted (cursor kept); items reappearing clear the candidate. A last page CUT SHORT (cap / budget / sick
@@ -476,7 +476,7 @@ export type ListsAlternation = 'off' | 'outside-window' | 'lists' | 'tap' | 'fal
 /** Why the lists DRAIN stopped short. */
 export type ListsDrainStopReason = StopReason | 'store-stopped';
 
-type PageOutcome = { kind: 'page'; items: CatalogItem[]; hasMore: boolean } | { kind: 'stopped'; reason: StopReason };
+type PageOutcome = { kind: 'page'; items: CatalogItem[]; hasMore: boolean; pageCap?: true } | { kind: 'stopped'; reason: StopReason };
 
 /** One seed list the pass will actually poll, plus the declared ids that collapsed onto its url. */
 interface SeedListTarget {
@@ -1036,24 +1036,25 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
     }
     if (!res.ok) {
       // PASS-STRATEGY: the engine names a challenge page in its 502 envelope; only an alternated store's tap reads it.
-      if (st.obs && (axis === 'recent' || axis === 'backfill')) {
-        const failure: unknown = await Promise.resolve()
-          .then(() => res.json())
-          .catch(() => undefined);
-        if (isPlainObject(failure) && failure.reason === 'challenge page') st.obs.challenges++;
-      }
+      const answered: unknown = await Promise.resolve()
+        .then(() => res.json())
+        .catch(() => undefined);
+      const failure = isPlainObject(answered) ? answered : {};
+      const reason = typeof failure.reason === 'string' ? failure.reason : undefined;
+      if (st.obs && (axis === 'recent' || axis === 'backfill') && reason === 'challenge page') st.obs.challenges++;
       st.summary.errors++;
-      logger.warn('[CRAWLER] catalog failed', { siteId: st.siteId, ...where, status: res.status });
+      logger.warn('[CRAWLER] catalog failed', { siteId: st.siteId, ...where, status: res.status, ...(reason !== undefined ? { reason } : {}) });
       // E8 — the status here is the SCRAPER's, not the store's: 5xx = our own engine faulting,
       // anything else lands in the operator's triage bucket rather than posing as a store verdict.
-      emitFailure({
+      // A list page the STORE refused is reported by the engine, which saw who refused: one row, not two.
+      if (failure.reported !== true) emitFailure({
         site: st.siteId,
         target: listingTarget(st.siteId, axis, where),
         kind: 'listing',
         origin: 'crawler',
         reasonClass: res.status >= 500 ? 'http_5xx' : 'other',
         httpStatus: res.status,
-        message: `catalog GET answered ${res.status}`,
+        message: `catalog GET answered ${res.status}${reason !== undefined ? `: ${reason}` : ''}`,
       });
       return stop('failed');
     }
@@ -1099,7 +1100,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
   const fetchCatalog = async (st: StoreState, url: string, where: Record<string, unknown>, axis: Phase): Promise<PageOutcome> => {
     const out = await fetchCatalogAs(st, url, where, axis, {
       label: 'a listing',
-      parse: (body) => (Array.isArray(body.items) ? { items: sanitizeItems(body.items), hasMore: body.hasMore === true } : undefined),
+      parse: (body) => (Array.isArray(body.items) ? { items: sanitizeItems(body.items), hasMore: body.hasMore === true, ...(body.pageCap === true ? { pageCap: true as const } : {}) } : undefined),
     });
     return out.kind === 'ok' ? { kind: 'page', ...out.value } : out;
   };
@@ -1109,8 +1110,28 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
    * recentMaxPages past a saved backfill cursor), and one shared axis label would collapse the two
    * axes' failures onto one row — one attempts counter, and no way to see which axis is broken.
    */
-  const fetchPage = (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> =>
-    fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase);
+  const fetchPage = async (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> => {
+    // Page 1 of a store we know items of cannot honestly be empty; only the engine can say so AND name who
+    // answered, so it is told (`known=1`) and fails an empty page 1 itself.
+    const known = page === 1 && Object.keys(st.ledger!.enqueued).length > 0 ? '&known=1' : '';
+    const out = await fetchCatalog(st, `${catalogUrl(st.siteId, page)}${known}`, { page }, phase);
+    if (out.kind !== 'page' || out.pageCap !== true || phase !== 'recent') return out;
+    // THE PAGE CAP (HTTP 400 past the last page) ends a backfill. The recent read looks at the first few pages
+    // only, where a 400 is a refusal.
+    st.summary.errors++;
+    st.stopped = true;
+    logger.warn('[CRAWLER] recent page refused with HTTP 400', { siteId: st.siteId, page });
+    emitFailure({
+      site: st.siteId,
+      target: listingTarget(st.siteId, phase, { page }),
+      kind: 'listing',
+      origin: 'crawler',
+      reasonClass: 'other',
+      httpStatus: 400,
+      message: 'the store answered 400 to a recent list page',
+    });
+    return { kind: 'stopped', reason: 'failed' };
+  };
 
   const enqueueItem = async (st: StoreState, collectUrl: string, itemId: string, priority?: 'COLD'): Promise<PostOutcome> => {
     let r: GateResult<HttpResponseLike>;
@@ -1369,7 +1390,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
         return;
       }
       if (exhaustionSignal) {
-        // Never trust one empty page (the LISTING fetch is still status-blind — see the header).
+        // Never trust one empty page (see the header).
         // Confirm across runs at the SAME cursor.
         if (b.exhaustedAt !== undefined || b.exhaustCandidateCursor === cursor) {
           clearExhaustion(ledger);

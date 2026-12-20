@@ -28,6 +28,7 @@ import { markStaleIfStored, type CfCookieSource, type CfCookieStoreLike } from '
 import { saysBotCheck, type BlockSignals } from './blockSignals.js';
 import { hostPause } from './hostPause.js';
 import { parseRetryAfterMs } from './retryAfter.js';
+import { isBrowserCheck } from './engineServices/challengeDetect.js';
 
 /** What a fetch site knows about one response. */
 export interface GateOutcome extends BlockSignals {
@@ -107,8 +108,10 @@ export function gateFailureReason(o: GateOutcome, lane: string): string {
 }
 
 /**
- * THE ONE PLACE that decides what a SCRAPE_HOST_PAUSE host's refusal means, for every caller; any other
- * host, and any other answer, is `undefined` and nothing moves.
+ * THE ONE PLACE that decides what a refusal means, for every caller. On ANY host, listed or not and whatever
+ * the status, a BROWSER CHECK (isBrowserCheck on the body) opens the host's challenge stop, owes one trial
+ * after it, and is `challenge`. The rest is for a SCRAPE_HOST_PAUSE host; any other host, and any other
+ * answer, is `undefined` and nothing moves.
  *   - A bot check (a flagged Cloudflare page, `cf-mitigated: challenge` whatever the body, a plain 403)
  *     opens the host's challenge stop at once: `challenge`. Checked first, so a Cloudflare 429 is never a pause.
  *   - A plain 429 pauses the host, longer for each one since its last clean page (pauseFor429): `held`.
@@ -116,12 +119,20 @@ export function gateFailureReason(o: GateOutcome, lane: string): string {
  */
 export function decidePause(
   deps: { cooldown: ChallengeCooldown; store: CfCookieStoreLike },
-  fetch: Omit<GateOutcome, 'body' | 'statusBlind'> & { url: string; host: string; lane: string },
+  fetch: Omit<GateOutcome, 'body' | 'statusBlind'> & { body?: string; url: string; host: string; lane: string },
 ): PauseVerdict | undefined {
   const { url, host, lane, status } = fetch;
-  if (!hostPause().covers(host)) return undefined;
-  // Any decided answer ends a trial send; only a clean page (observeGate) ends the trial itself.
+  // Any answer ends a trial send (nothing happens on a host that owes none); only a clean page (observeGate)
+  // ends the trial itself.
   deps.cooldown.settleTrial(host);
+  if (fetch.body !== undefined && isBrowserCheck(fetch.body)) {
+    const reason = `browser check via ${lane} transport`;
+    deps.cooldown.open(host, reason, lane);
+    deps.cooldown.requireTrial(host);
+    markStaleIfStored(deps.store, url, host, lane, reason);
+    return 'challenge';
+  }
+  if (!hostPause().covers(host)) return undefined;
   const challenged = fetch.challenge === true || saysBotCheck(fetch.mitigated);
   if (challenged || status === 403) {
     const reason = `${challenged ? 'challenge page' : 'HTTP 403'} via ${lane} transport`;
@@ -135,8 +146,8 @@ export function decidePause(
 }
 
 /**
- * Judge one response at a fetch site and move the gate state. A pause host's refusal is decided first
- * ({@link decidePause}). On CLEAN the host's run is reset and
+ * Judge one response at a fetch site and move the gate state. A browser check, and a pause host's refusal, is
+ * decided first ({@link decidePause}). On CLEAN the host's run is reset and
  * the caller keeps its own FRESH / cooldown-clear step (and its own guards). On a GATE FAILURE of a
  * gated host the stored cookies are marked stale and a strike is recorded (N opens the cooldown).
  * A flagged challenge and every other answer (a 404, a non-empty 403, a 5xx from a non-gated host,
@@ -151,8 +162,8 @@ export function observeGate(
   if (fetch.challenge === true) return 'challenge';
   if (isCleanFetch(fetch)) {
     deps.cooldown.resetGateFailures(fetch.host);
-    if (fetch.status === 200 && hostPause().covers(fetch.host)) {
-      deps.cooldown.endRefusals(fetch.host);
+    if (fetch.status === 200) {
+      if (hostPause().covers(fetch.host)) deps.cooldown.endRefusals(fetch.host);
       deps.cooldown.endTrial(fetch.host);
     }
     return 'clean';

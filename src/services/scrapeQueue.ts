@@ -25,7 +25,7 @@ import { getSessionManager, resetSessionManager, SessionManager, SessionPausedEv
 import { notifyItemFailed } from './webhookClient.js';
 import { enrichmentLogger } from '../utils/logger.js';
 import { createScrapingService } from './engineServices/scrapingService.js';
-import { createCapturingFetch, laneOf, ChallengePageError, FetchHeadersUnsupportedError, FetchMethodUnsupportedError, type CapturingFetch, type CapturingFetchResult, type CapturingFetchTransports } from './engineServices/capturingFetch.js';
+import { createCapturingFetch, laneOf, BrowserCheckError, ChallengePageError, FetchHeadersUnsupportedError, FetchMethodUnsupportedError, type CapturingFetch, type CapturingFetchResult, type CapturingFetchTransports } from './engineServices/capturingFetch.js';
 import { evaluateRecordFetch, RecordFetchStatusError } from './recordFetchGate.js';
 import { messageWithoutRefusal, refusalFactsOf, refusalLogLine } from './refusalFacts.js';
 import { nameLiftedFromChallenge, tallyCapturingFetch, tallyPageFetcher, type FollowUpTally } from './challengeRecovery.js';
@@ -46,6 +46,7 @@ import { ResidentialEgressUnavailableError } from './residentialEgress.js';
 import { ChallengeLaneUnavailableError } from './browserChallenge.js';
 import { getCfCookieStore, markStaleIfStored, markFreshIfStored, type CfCookieStoreLike } from './cookieJar.js';
 import { observeGate } from './gateSignal.js';
+import { isBrowserCheck } from './engineServices/challengeDetect.js';
 import { HostHeldError, hostPause } from './hostPause.js';
 import { trackAnswer } from './answerCount.js';
 import { getRawCaptureSink } from './s3ObjectStore.js';
@@ -533,6 +534,7 @@ function resolveHostHardFloorMs(): number {
 function challengeRefused(url: string, lane: string, page: CapturingFetchResult, warnings: string[] = []): ChallengePageError {
   const refusal = refusalFactsOf(page);
   console.warn(refusalLogLine({ url, transport: lane, ...(page.status !== undefined ? { status: page.status } : {}), path: 'challenge' }, refusal));
+  if (isBrowserCheck(page.html)) return new BrowserCheckError(url, lane, refusal);
   return new ChallengePageError(url, lane, warnings, refusal);
 }
 
@@ -2323,7 +2325,7 @@ export class ScrapeQueue {
       const wait = this.sendRecordOrWait(host, item.url);
       if (wait === 0) {
         // After a stop, one send at a time until a clean page: this one claims the trial, or waits for it.
-        if (host !== undefined && hostPause().covers(host) && !cooldown.claimTrial(host)) throw new HeldBeforeSend();
+        if (host !== undefined && !cooldown.claimTrial(host)) throw new HeldBeforeSend();
         break;
       }
       await new Promise<void>(resolve => setTimeout(resolve, wait));
@@ -2382,9 +2384,9 @@ export class ScrapeQueue {
     // /health/detailed, and the cookie runbook). Costs one comparison on traffic that was happening
     // anyway, moves nothing unless that exact pair is seen, and never throws.
     observeMfcItemFetch(item.url, page.status, { body: page.html, challenge: page.challenge });
-    // A bot check on a pause host has already opened the stop (decidePause). The figure fails here, before
-    // its ruleset could send a follow-up to the host that just refused us.
-    if (verdict === 'challenge' && host !== undefined && hostPause().covers(host)) {
+    // A browser check on any host, or a bot check on a pause host, has already opened the stop (decidePause).
+    // The figure fails here, before its ruleset could send a follow-up to the host that just refused us.
+    if (verdict === 'challenge' && host !== undefined && (hostPause().covers(host) || isBrowserCheck(page.html))) {
       throw challengeRefused(item.url, laneOf(searchFetch), page);
     }
     // STATUS GATE (R1) — what the STORE said, before the ruleset is asked to lift anything. Every
@@ -2803,8 +2805,9 @@ export class ScrapeQueue {
         if (host !== undefined) {
           // A pause host whose window is open: the figure keeps its place. Asked BEFORE acquireHostSlot,
           // which would book a slot for a figure that is not going.
-          // An unlisted host is asked only about a pause, so its own cooldown checks are as on base.
-          if (pause.covers(host) ? challengeCooldown.isOpen(host) || challengeCooldown.trialBusy(host) : challengeCooldown.isPausedOnly(host)) {
+          // An unlisted host is asked only about a pause and a trial that is out (after a browser check), so its
+          // own cooldown checks are as on base.
+          if ((pause.covers(host) ? challengeCooldown.isOpen(host) : challengeCooldown.isPausedOnly(host)) || challengeCooldown.trialBusy(host)) {
             hostPacedCount++;
             minHostWaitMs = Math.min(minHostWaitMs, challengeCooldown.remaining(host) || HELD_RECHECK_MS, HELD_RECHECK_MS);
             continue;
@@ -3057,9 +3060,11 @@ export class ScrapeQueue {
     });
 
     // Handle rate limiting specially. A pause host's 429 or bot check takes this brake exactly as on base:
-    // its pause or stop only adds waiting on top.
+    // its pause or stop only adds waiting on top. A browser check never takes it: that stop is the host's
+    // alone, and the brake would slow every other store.
+    const hostOnly = error instanceof BrowserCheckError;
     if (errorType === 'rate_limited') {
-      this.handleRateLimit();
+      if (!hostOnly) this.handleRateLimit();
       // U2 (R1): a paced figure refused (a 429, a bot check, a parser naming Cloudflare) starts the hold.
       if (this.pace().isPacedFigure(item.url)) this.pace().noteRefusal(this.hostOf(item.url) as string);
 
@@ -3078,7 +3083,8 @@ export class ScrapeQueue {
     // network (the host was cooling, so nothing was fetched), so it is NEUTRAL to the adaptive lane:
     // resetting the streak on it would let a trickle of same-host cooling items block the recovery a
     // real challenge escalated, holding the ×1.4 backoff + rateLimited flag open for the whole window.
-    if (errorType !== 'challenge_cooldown') {
+    // A browser check is neutral too: it must not prolong a brake another store caused.
+    if (errorType !== 'challenge_cooldown' && !hostOnly) {
       this.consecutiveSuccesses = 0;
     }
 

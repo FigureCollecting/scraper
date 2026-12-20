@@ -25,7 +25,9 @@ import { resolveByIdUrl, resolveListingUrl } from './retrievalPlanner.js';
 import { withCollectUrl, withTimeout, type LookupServices } from './assembleLookup.js';
 import { sanitizeForLog } from '../utils/security.js';
 import { isSafeRotatingName } from '../utils/rotatingName.js';
-import { isCloudflareChallenge } from '../services/engineServices/challengeDetect.js';
+import { isBrowserCheck, isCloudflareChallenge } from '../services/engineServices/challengeDetect.js';
+import { classifyFetchFailure, type FetchReasonClass } from '../services/failureClassifier.js';
+import { formatRefusal, refusalFactsOf } from '../services/refusalFacts.js';
 import { getChallengeCooldown, normalizeHost } from '../services/challengeCooldown.js';
 import { getCfCookieStore, markStaleIfStored, markFreshIfStored } from '../services/cookieJar.js';
 import { observeGate, gateOutcomeOf, gateFailureReason } from '../services/gateSignal.js';
@@ -67,10 +69,42 @@ export type CatalogResult =
       hasMore: boolean;
       nextPage?: number;
       count: number;
+      /** The store refused the page as past its page cap (HTTP 400): the end of a backfill, and nothing else. */
+      pageCap?: true;
     }
   | { status: 'unsupported'; siteId: string; reason: string }
   | { status: 'cooldown'; siteId: string; host: string; remainingMs: number }
-  | { status: 'failed'; siteId: string; reason: string };
+  /** `reported` = the engine has written the failure row, so the caller writes none. */
+  | { status: 'failed'; siteId: string; reason: string; reported?: true };
+
+/** What the caller knows about the store that the engine cannot. */
+export interface CatalogAsk {
+  /** The caller's ledger already holds items of this store, so an empty first page is an error. */
+  known?: boolean;
+}
+
+/**
+ * Whether a listing that must be JSON (its path ends in `.json`) answered something else. A listing at any
+ * other path may be HTML, and its parser is the judge.
+ */
+function isNotTheJsonAskedFor(url: string, body: string): boolean {
+  if (!new URL(url).pathname.endsWith('.json')) return false;
+  try {
+    JSON.parse(body);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The failure class of a refused list page. A 404 or 410 is NOT `gone_*`: that class closes its row as "the
+ * store removed it", and a list page is not an item.
+ */
+function listingReasonClass(status: number): FetchReasonClass {
+  if (status === 404 || status === 410) return 'other';
+  return classifyFetchFailure({ httpStatus: status, ...(status === 401 ? { errorType: 'gone_or_denied' as const } : {}) }).reasonClass;
+}
 
 /**
  * One SYNTHESIZED window of a `byRange` store's id space, walking DOWN from `from`. Shaped like the
@@ -216,7 +250,7 @@ const MAX_ID_RANGE_COUNT = 200;
 
 export interface Catalog {
   /** One page of `siteId`'s newest-first listing; `page` defaults to the store's `byListing.pageStart` (else 1). */
-  catalog(siteId: string, page?: number): Promise<CatalogResult>;
+  catalog(siteId: string, page?: number, ask?: CatalogAsk): Promise<CatalogResult>;
   /**
    * One descending window of `siteId`'s SEQUENTIAL id space — `count` ids from `from` down, each
    * decorated with the collect URL its `byId.urlTemplate` builds. It fetches nothing and parses
@@ -369,7 +403,8 @@ export function assembleCatalog(services: CatalogServices): Catalog {
     const upstream = gate.status;
     // A challenge body is NOT an empty shelf: parsing it would report the list as yielding
     // nothing, which on a SLOW-cadence axis is a silence nobody would question for a week.
-    if (isCloudflareChallenge(body)) {
+    // (A browser check is the gate's to decide, below: it stops any host.)
+    if (isCloudflareChallenge(body) && !isBrowserCheck(body)) {
       cd.open(host, `${label} list challenge page`, transport.transport ?? 'http');
       markStaleIfStored(cfStore, url, host, transport.transport ?? 'http', `${label} list challenge page`);
       return fail('challenge page', { failure: 'deterministic', blocked: true });
@@ -499,7 +534,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
       };
     },
 
-    async catalog(siteId, page) {
+    async catalog(siteId, page, ask = {}) {
       const caps = services.profiles.forSite(siteId);
       if (!caps) return { status: 'unsupported', siteId, reason: 'unknown store' };
       const byListing = caps.retrieval?.byListing;
@@ -545,20 +580,49 @@ export function assembleCatalog(services: CatalogServices): Catalog {
           withTimeout(services.fetchSearchDetail ? services.fetchSearchDetail(url, transport) : services.fetchSearch(url, transport), ms, 'catalog fetch'),
         );
         if (!sent.sent) return { ...notSent(host, sent), siteId };
-        const gate = gateOutcomeOf(sent.value);
+        const answer = sent.value;
+        const gate = gateOutcomeOf(answer);
         const body = gate.body;
+        /**
+         * The store answered, and not with a list page: one failure row naming who refused (refusalFacts; the
+         * answer's own text never reaches it), and `failed`, so no caller reads the page as "nothing new" or as
+         * the end. Written here because only the engine saw the answer. The row is one per page, whichever phase
+         * asked, so repeats update it.
+         */
+        const refused = (reason: string, reasonClass: FetchReasonClass): CatalogResult => {
+          const facts = formatRefusal(refusalFactsOf({ ...(typeof answer === 'string' ? {} : answer), html: body }));
+          // eslint-disable-next-line no-console
+          console.warn(`[catalog] ${sanitizeForLog(siteId)} page ${pageNo} failed: ${reason} (${facts})`);
+          const report = services.reportFailure;
+          if (!report) return { status: 'failed', siteId, reason };
+          try {
+            void Promise.resolve(report({
+              site: siteId,
+              target: `fc:listing/${siteId}?page=${pageNo}`,
+              kind: 'listing',
+              origin: 'crawler',
+              reasonClass,
+              ...(gate.status !== undefined ? { httpStatus: gate.status } : {}),
+              message: `${reason} (${facts})`,
+              transport: transport.transport ?? 'http',
+              ...(ruleset.version !== undefined ? { rulesetVersion: ruleset.version } : {}),
+            })).catch(() => {});
+          } catch {
+            // Bookkeeping never changes what the listing answered.
+          }
+          return { status: 'failed', siteId, reason, reported: true };
+        };
         // HONEST LISTING: a CF challenge/block body is NOT a catalog page — extractListing would
         // lift 0 items and pose the page as "end of catalog". Detect it BEFORE parsing, open the
         // host's cooldown so the queue and the next crawl leave it alone, and report failed.
-        if (isCloudflareChallenge(body)) {
-          // eslint-disable-next-line no-console
-          console.warn(`[catalog] ${sanitizeForLog(siteId)} page ${pageNo} failed: challenge page`);
+        // (A browser check is the gate's to decide, below: it stops any host.)
+        if (isCloudflareChallenge(body) && !isBrowserCheck(body)) {
           // The lane matters: a browser-lane challenge opens at least 3 h.
           cd.open(host, 'catalog challenge page', transport.transport ?? 'http');
           // STORED-COOKIE STALE signal: a host WITH stored cookies still challenged → dead cookie,
           // marked once via the lane that fetched (a host without stored cookies is never marked).
           markStaleIfStored(cfStore, url, host, transport.transport ?? 'http', 'catalog challenge page');
-          return { status: 'failed', siteId, reason: 'challenge page' };
+          return refused('challenge page', 'challenge');
         }
         // A clean listing for a host WITH stored cookies is the FRESH signal (clears a stale mark).
         // CLEAN means a 2xx the lane SAW with a real body (gateSignal): an empty body or a 5xx from a
@@ -568,13 +632,21 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         const verdict = observeGate({ cooldown: cd, store: cfStore }, { url, host, lane, searchFetch: transport, ...gate });
         // HONEST LISTING, as for a challenge: a refused gate is not a catalog page — parsing it would
         // pose the store as "end of catalog". Report it failed; the strike above already counted.
-        // So is a pause host's bot check or 429, which has already closed the host.
-        if (verdict === 'gate_failure' || verdict === 'challenge' || verdict === 'held') {
-          const reason = verdict === 'gate_failure' ? gateFailureReason(gate, lane) : verdict === 'held' ? 'store answered 429' : 'challenge page';
-          // eslint-disable-next-line no-console
-          console.warn(`[catalog] ${sanitizeForLog(siteId)} page ${pageNo} failed: ${reason}`);
-          return { status: 'failed', siteId, reason };
+        // So is a browser check, and a pause host's bot check or 429: each has already closed the host.
+        if (verdict === 'challenge') return refused('challenge page', 'challenge');
+        if (verdict === 'held') return refused('store answered 429', 'http_429');
+        const upstream = gate.status;
+        if (verdict === 'gate_failure') {
+          return refused(gateFailureReason(gate, lane), upstream !== undefined && upstream >= 400 ? listingReasonClass(upstream) : 'other');
         }
+        const firstPage = pageNo === (byListing.pageStart ?? 1);
+        if (upstream !== undefined && upstream >= 400) {
+          // THE PAGE CAP: a storefront answers 400 to a page past its cap, which is how the backfill of a large
+          // catalogue ends (the crawler confirms an end on a second run). Never page 1.
+          if (upstream !== 400 || firstPage) return refused(`store answered ${upstream}`, listingReasonClass(upstream));
+          return { status: 'ok', siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0, pageCap: true };
+        }
+        if (isNotTheJsonAskedFor(url, body)) return refused('listing body is not JSON', 'parse');
         // A clean page inside an OPEN window (opened while this fetch was in flight) is not FRESH either.
         if (verdict === 'clean' && !cd.isOpen(host)) markFreshIfStored(cfStore, url, host);
         // UNTRUSTED plugin output: a non-object page → no items; a non-array `items` → none; each
@@ -585,6 +657,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         const items = Array.isArray(raw.items)
           ? raw.items.map(normalizeItem).filter((it): it is ListingPage['items'][number] => it !== undefined)
           : [];
+        if (firstPage && items.length === 0 && ask.known === true) return refused('listing empty for a store with known items', 'parse');
         const hasMore = typeof raw.hasMore === 'boolean' ? raw.hasMore : items.length > 0;
         const nextPage = Number.isInteger(raw.nextPage) && (raw.nextPage as number) > pageNo
           ? (raw.nextPage as number)

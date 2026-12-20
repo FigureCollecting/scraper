@@ -107,6 +107,37 @@ export function isCloudflareBlockPage(html: string): boolean {
   return BLOCK_TITLE.test(html) || html.includes(BLOCK_MARKER) || isCloudflarePlainTextBlock(html);
 }
 
+/** Only the head of a page is read for a browser check: its title and markers sit in the first few KB. */
+const CHECK_HEAD = 64 * 1024;
+/** The whole <title> or the first <h1> of the storefront platform's own browser-check pages. */
+const CHECK_WORDING =
+  /<title>\s*(?:Verify your browser|Browser verification)\s*<\/title>|<h1[^>]{0,200}>\s*(?:Quick security check|Verifying your browser)\s*<\/h1>/i;
+/** What those pages are built from: the human-signals library, the Turnstile script, or the script pair below. */
+const CHECK_LIBRARY = /id=["']human-signals-library["']|challenges\.cloudflare\.com\/turnstile/i;
+const CHECK_DATA = /id=["']challenge-data["']/i;
+const CHECK_WORKER = /id=["']challenge-worker["']/i;
+/** The same check as Cloudflare serves it under the platform's template; it also carries `_cf_chl_opt`. */
+const CHECK_CF_TITLE = /<title>\s*Verifying your connection\.{3}\s*<\/title>/i;
+
+/**
+ * Whether `html` is the storefront platform's browser check ("Verify your browser", "confirm you're human"),
+ * served in place of any page of any of its stores, with a 403 or a 200. It needs the page's own WORDING and a
+ * STRUCTURAL marker: a storefront loads some of the same scripts, and a product's text may hold the words. A body
+ * that is not a markup document (a product's JSON) is never one.
+ */
+export function isBrowserCheck(html: string): boolean {
+  if (typeof html !== 'string') return false;
+  const head = html.slice(0, CHECK_HEAD);
+  if (!head.trimStart().startsWith('<')) return false;
+  if (CHECK_CF_TITLE.test(head)) return head.includes('_cf_chl_opt');
+  return CHECK_WORDING.test(head) && (CHECK_LIBRARY.test(head) || (CHECK_DATA.test(head) && CHECK_WORKER.test(head)));
+}
+
+/** Whether `html` is any page a store's gate serves instead of the real one: Cloudflare's, or a browser check. */
+export function isChallengePage(html: string): boolean {
+  return isCloudflareChallenge(html) || isBrowserCheck(html);
+}
+
 /**
  * Whether `html` is a Cloudflare interstitial — a managed-JS / IUAM challenge OR a block / rate-limit
  * error page — rather than real content. Conservative: true only when a challenge-specific token is

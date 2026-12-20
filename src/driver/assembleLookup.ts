@@ -25,7 +25,7 @@
  */
 import { planRetrieval, composeNameQuery, normalizeText, resolveByIdUrl } from './retrievalPlanner.js';
 import { sanitizeForLog } from '../utils/security.js';
-import { isCloudflareChallenge } from '../services/engineServices/challengeDetect.js';
+import { isBrowserCheck, isCloudflareChallenge } from '../services/engineServices/challengeDetect.js';
 import { getChallengeCooldown, normalizeHost, type ChallengeCooldown } from '../services/challengeCooldown.js';
 import { getCfCookieStore, markStaleIfStored, markFreshIfStored, type CfCookieStoreLike } from '../services/cookieJar.js';
 import { observeGate, gateOutcomeOf } from '../services/gateSignal.js';
@@ -382,7 +382,8 @@ export function assembleLookup(services: LookupServices): Lookup {
           // would silently lift 0 candidates and pose the store as "carries nothing". Detect it BEFORE
           // parsing: report the store `failed` with a logged reason, and OPEN its host's cooldown so
           // the ingest queue and a later lookup leave it alone. Raw-capture stays inside fetchSearch.
-          if (isCloudflareChallenge(body)) {
+          // (A browser check is the gate's to decide, below: it stops any host.)
+          if (isCloudflareChallenge(body) && !isBrowserCheck(body)) {
             // eslint-disable-next-line no-console
             console.warn(`[lookup] ${sanitizeForLog(p.siteId)} search failed: challenge page`);
             cd.open(p.host, 'search challenge page', transport.transport ?? 'http');
@@ -413,7 +414,7 @@ export function assembleLookup(services: LookupServices): Lookup {
             { cooldown: cd, store: cfStore },
             { url: p.url, host: normalizeHost(p.host), lane: transport.transport ?? 'http', searchFetch: transport, ...outcome },
           );
-          // A pause host's bot check or 429 has closed the host: its body is no result page.
+          // A browser check, or a pause host's bot check or 429, has closed the host: its body is no result page.
           if (verdict === 'challenge' || verdict === 'held') {
             const held = verdict === 'held';
             // eslint-disable-next-line no-console
