@@ -303,6 +303,8 @@ export interface ClockPace {
   sendCap(host: string): number | undefined;
   /** The host's `pace` block, given the sends of the trailing hour. */
   view(host: string, now: number, capUsed: number): PaceView | undefined;
+  /** A request to the host left (any caller): the pace's idle rule, on its own monotonic clock. */
+  noteSend?(host: string): void;
 }
 
 /** One refused reservation, or one latency sample. */
@@ -620,6 +622,7 @@ export class HostClock {
     trim(log, sentAt);
     this.observed.set(key, log);
     this.lastObserved.set(key, sentAt);
+    if (send.floorMs !== undefined) this.pace?.noteSend?.(key);
   }
 
   /** Whether the clock had held back the host's latest observed send. Ask in the same step as its recordSend. */

@@ -66,6 +66,8 @@ interface PaceRigOptions {
   answer?: (url: string, n: number) => Answer | Promise<Answer>;
   latencyMs?: number;
   startAt?: number;
+  /** The hold after the process start; the rule tests run without it (0) unless they test it. */
+  bootHoldMs?: number;
 }
 
 function paceRig(o: PaceRigOptions = {}): PaceRig {
@@ -92,6 +94,7 @@ function paceRig(o: PaceRigOptions = {}): PaceRig {
     cooldown: rig.cooldown,
     store,
     pauseCovers: host => hostPause().covers(host),
+    bootHoldMs: 'bootHoldMs' in o ? o.bootHoldMs : 0, // undefined: startAdaptivePace's default (60 min)
   });
   pace = started.pace;
   rig.queue.setAdaptivePace(pace);
@@ -232,16 +235,18 @@ describe('the edges of the switch and the store', () => {
     expect(deployed.pace.covers(MFC)).toBe(true);
   });
 
-  it('a store without latches starts unlatched; a store whose read throws starts unlatched and says nothing', () => {
+  it('a store without latches starts unlatched; a store whose read throws starts LATCHED (fail closed, R1); a failed save still latches', () => {
     process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
     const clock = new HostClock(parseHostClockScope(MFC), MFC);
     clock.setFloorSource(() => 6000);
     const bare = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store: { durable: true }, pauseCovers: () => true });
     expect(bare.pace.view(MFC, 0, 0)?.latched).toBe(false);
-    const throwing = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store: { durable: true, latches: () => { throw new Error('disk'); }, saveLatch: () => { throw new Error('disk'); } }, pauseCovers: () => true });
-    expect(throwing.pace.view(MFC, 0, 0)?.latched).toBe(false);
-    throwing.pace.noteWindow(MFC, 'bot-check'); // a save that throws still latches in memory
-    expect(throwing.pace.view(MFC, 0, 0)?.latched).toBe(true);
+    const unreadable = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store: { durable: true, latches: () => { throw new Error('disk'); } }, pauseCovers: () => true });
+    expect(unreadable.pace.view(MFC, 0, 0)?.latched).toBe(true);
+    expect(unreadable.warnings.join('\n')).toMatch(/latched at 7000 ms since an unreadable time \(arm unreadable\)/);
+    const saveFails = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store: { durable: true, latches: () => [], saveLatch: () => { throw new Error('disk'); } }, pauseCovers: () => true });
+    saveFails.pace.noteWindow(MFC, 'bot-check'); // a save that throws still latches in memory
+    expect(saveFails.pace.view(MFC, 0, 0)?.latched).toBe(true);
   });
 
   it('a corrupt saved latch row still latches (an unreadable arm holds whatever the variable says)', () => {
@@ -653,6 +658,149 @@ describe('F4 ruling: a 429 from any caller is a failure of the host', () => {
   });
 });
 
+describe('R1 rulings: the hold, the boot hold, fail closed, S1, S2, S4, X02', () => {
+  const figureGaps = (sends: readonly Send[]) => gapsOf(sends.filter(s => /^\/item\/\d+\/?$/.test(urlOf(s).pathname)));
+
+  it('B1 HOLD: after a refusal from any caller, 60 minutes at develop\'s 6000 or more; each refusal restarts it; then it steps down again', async () => {
+    let refuseAt = -1;
+    live = paceRig({ answer: url => (url.includes('?image=') && Date.now() - T0 >= refuseAt && refuseAt >= 0 ? { status: 429, body: 'slow' } : CLEAN) });
+    for (let i = 1; i <= 2500; i++) live.rig.enqueue(itemUrl(i));
+    await advance(15 * MIN, 10_000);
+    expect(live.pace.gapMs(MFC)).toBe(3000);
+    refuseAt = Date.now() - T0;
+    void live.image(`https://${MFC}/?image=1`).catch(() => undefined);
+    await advance(15_000, 500); // the image waits for its clock slot, then meets the 429
+    refuseAt = -1;
+    const at1 = Date.now() - T0;
+    await advance(30 * MIN, 10_000);
+    refuseAt = Date.now() - T0; // a second refusal 30 min in restarts the hour
+    void live.image(`https://${MFC}/?image=2`).catch(() => undefined);
+    await advance(15_000, 500);
+    refuseAt = -1;
+    const at2 = Date.now() - T0;
+    await advance(75 * MIN, 10_000);
+    const sends = live.rig.sendsTo(MFC);
+    const held = figureGaps(sends.filter(s => s.at > at1 + 61_000 && s.at < at2 + 60 * MIN));
+    const after = figureGaps(sends.filter(s => s.at > at2 + 60 * MIN));
+    report('hold: figure gaps during (min), after (min)', [Math.min(...held), Math.min(...after)]);
+    expect(held.length).toBeGreaterThan(300);
+    expect(Math.min(...held)).toBeGreaterThanOrEqual(6000);
+    expect(Math.min(...after)).toBeLessThan(6000); // after a clean hour it steps down again
+  });
+
+  it('B1 HOLD: a 403 page (a bot check), and a parser error naming Cloudflare, each start the hold', async () => {
+    live = paceRig();
+    live.rig.registry.registerRuleset({ ...live.rig.registry.getRulesetForUrl(itemUrl(1))!, extractAsync: async (_h: string, url: string) => {
+      if (url.endsWith('/item/30')) throw new Error('[EXTRACT] Cloudflare markup, no record');
+      return { source: { site: 'mfc', itemId: new URL(url).pathname, url, extractedAt: '', rulesetVersion: '1' }, fields: { name: 'x' }, warnings: [] };
+    } } as any);
+    for (let i = 1; i <= 29; i++) live.rig.enqueue(itemUrl(i));
+    await advance(3 * MIN, 2000);
+    const t = new AdaptivePace([{ host: MFC, floorMs: 3000, ceilingMs: 30000, arm: 1 }], { now: () => 0 });
+    t.noteWindow(MFC, 'bot-check');
+    expect(t.view(MFC, 0, 0)?.heldMs).toBe(PACE.holdMs);
+    live.rig.enqueue(itemUrl(30));
+    await advance(MIN, 2000);
+    expect(live.pace.view(MFC, Date.now(), 0)?.heldMs).toBeGreaterThan(PACE.holdMs - 2 * MIN);
+  });
+
+  it('B2 BOOT: the start counts as a refusal: 60 minutes at 6000, and no sliding 60 minutes over 900 across a restart', async () => {
+    const dir = tempDir();
+    live = paceRig({ dir, latencyMs: 300, bootHoldMs: undefined as any });
+    expect(live.pace.view(MFC, Date.now(), 0)?.heldMs).toBe(PACE.holdMs);
+    for (let i = 1; i <= 3000; i++) live.rig.enqueue(itemUrl(i));
+    await advance(75 * MIN, 2000);
+    const first = live.rig.sendsTo(MFC);
+    const bootGaps = figureGaps(first.filter(s => s.at < 60 * MIN));
+    report('boot hold: min figure gap in the first hour, after', [Math.min(...bootGaps), Math.min(...figureGaps(first.filter(s => s.at > 62 * MIN)))]);
+    expect(Math.min(...bootGaps)).toBeGreaterThanOrEqual(6000);
+    stopRig(live);
+    live.store.close();
+    stores.splice(stores.indexOf(live.store), 1);
+    live = paceRig({ dir, latencyMs: 300, startAt: T0 + 75 * MIN, bootHoldMs: undefined as any });
+    for (let i = 5001; i <= 8000; i++) live.rig.enqueue(itemUrl(i));
+    await advance(30 * MIN, 2000);
+    const all = [...first, ...live.rig.sendsTo(MFC)].map(s => s.at).sort((a, b) => a - b);
+    report('restart: most in any 60 min across it', maxInWindow(all, HOUR));
+    expect(maxInWindow(all, HOUR)).toBeLessThanOrEqual(900);
+  });
+
+  it('B3 FAIL CLOSED: a far-future, negative, text or NaN latch time latches and never throws; a start that throws inside still latches', () => {
+    process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
+    const clockOf = () => { const c = new HostClock(parseHostClockScope(MFC), MFC); c.setFloorSource(() => 6000); return c; };
+    for (const at of ['9000000000000000', '9007199254740991', '-5', "'x'", "'NaN'", '1.5']) {
+      const dir = tempDir();
+      durableStore(dir).close();
+      const db = new DatabaseSync(path.join(dir, QUEUE_DB_FILE));
+      db.prepare(`INSERT INTO host_pace_latch (host, arm, latched_at) VALUES (?, 2, ${at})`).run(MFC);
+      db.close();
+      const started = startAdaptivePace({ raw: `${MFC}=3000:30000@7`, clock: clockOf(), cooldown: new ChallengeCooldown(), store: durableStore(dir), pauseCovers: () => true });
+      expect([at, started.pace.view(MFC, 0, 0)?.latched]).toEqual([at, true]);
+    }
+    const throwing = clockOf();
+    throwing.setPace = () => { throw new Error('injected'); };
+    for (const latches of [() => [{ host: MFC, arm: 1, at: 0 }], () => { throw new Error('disk'); }]) {
+      const started = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock: throwing, cooldown: new ChallengeCooldown(), store: { durable: true, latches } as any, pauseCovers: () => true });
+      expect(started.pace.floorMs(MFC, itemUrl(1), 6000)).toBe(PACE.latchedGapMs);
+      expect(started.warnings.join('\n')).toMatch(/failed to start.*latched/);
+    }
+    const clean = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock: throwing, cooldown: new ChallengeCooldown(), store: { durable: true, latches: () => [] } as any, pauseCovers: () => true });
+    expect(clean.pace.floorMs(MFC, itemUrl(1), 6000)).toBe(6000); // no latch: develop
+  });
+
+  it.each([['catalog 41500', { CATALOG_STORE_TIMEOUT_MS: '41500' }, []], ['lookup 26500', { CATALOG_STORE_TIMEOUT_MS: '60000' }, [{ budgetMs: 26500, minFetchMs: 15000 }]]] as const)(
+    'S1: %s with the deployed jitter would not wait at the latched 7000: the pace stays off', (_n, env, budgets) => {
+      process.env.CATALOG_STORE_TIMEOUT_MS = env.CATALOG_STORE_TIMEOUT_MS;
+      const clock = new HostClock(parseHostClockScope(MFC), MFC, { jitterMs: () => 2000 });
+      clock.setFloorSource(() => 6000);
+      const started = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store: durableStore(tempDir()), pauseCovers: () => true, budgets: [...budgets] });
+      expect(started.pace.covers(MFC)).toBe(false);
+    });
+
+  it('S2: a bot check with the pace off is saved, and the pace honours it when it switches on', () => {
+    process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
+    const clock = new HostClock(parseHostClockScope(MFC), MFC);
+    clock.setFloorSource(() => 6000);
+    const store = durableStore(tempDir());
+    const cooldown = new ChallengeCooldown();
+    for (const raw of [undefined, `${MFC}=fast`]) {
+      const off = startAdaptivePace({ raw, clock, cooldown, store, pauseCovers: () => true });
+      expect(off.pace.covers(MFC)).toBe(false);
+    }
+    cooldown.open(MFC, 'challenge page', 'impersonate');
+    expect(store.latches?.()).toEqual([expect.objectContaining({ host: MFC, arm: 1 })]);
+    const on = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store, pauseCovers: () => true });
+    expect(on.pace.view(MFC, 0, 0)?.latched).toBe(true);
+  });
+
+  it('S4: a clock set back cannot skip the idle reset (elapsed time is monotonic)', async () => {
+    live = paceRig();
+    for (let i = 1; i <= 300; i++) live.rig.enqueue(itemUrl(i));
+    await advance(20 * MIN);
+    expect(live.pace.gapMs(MFC)).toBe(3000);
+    live.rig.queue.clear();
+    jest.setSystemTime(Date.now() - HOUR); // the wall clock goes back an hour
+    await advance(16 * MIN);
+    report('gap after 16 idle minutes with the clock set back', live.pace.gapMs(MFC));
+    expect(live.pace.gapMs(MFC)).toBe(6000);
+  });
+
+  it('X02: a pooled pick never takes a figure still in its 10-minute wait', async () => {
+    let k = 0;
+    live = paceRig({ answer: url => (url.endsWith('/item/1') && k++ === 0 ? timeout() : CLEAN) });
+    // A pick that takes the failed figure whenever it is offered.
+    const pick = (_h: string, _k: string, candidates: unknown[]) => Math.max(0, candidates.findIndex(c => JSON.stringify(c).includes('/item/1"')));
+    live.rig.queue.setPoolDispatch({ modeFor: () => 'pool', pick, forget: () => undefined, forgetAll: () => undefined } as any);
+    for (let i = 1; i <= 3; i++) live.rig.enqueue(itemUrl(i), { priority: 'WARM' });
+    await advance(20_000, 1000);
+    for (let i = 4; i <= 40; i++) live.rig.enqueue(itemUrl(i), { priority: 'WARM' });
+    await advance(5 * MIN, 1000);
+    const ones = live.rig.sendsTo(MFC).filter(s => s.url.endsWith('/item/1'));
+    report('pooled: sends of the failed figure (ms)', ones.map(s => s.at));
+    expect(ones).toHaveLength(1);
+  });
+});
+
 describe('U2-10 and U2-11: no speed without load', () => {
   it('U2-10: a trickle of 60 figures an hour earns no speed', async () => {
     live = paceRig();
@@ -727,7 +875,7 @@ describe('U2-12 and U2-14: restart and the observer', () => {
     expect(Math.min(...gaps)).toBeLessThan(5000); // fast gaps were sent
     expect(live.pace.gapMs(MFC)).toBeGreaterThan(4000); // and the gap is up again now
     expect(view().underFloor60m).toBe(0);
-    expect(view().pace).toEqual({ gapMs: live.pace.gapMs(MFC), floorMs: 3000, ceilingMs: 30000, latched: false, arm: 1, pauses60m: 0, capUsed60m: live.rig.sendsTo(MFC).filter(s => s.at > Date.now() - T0 - HOUR).length });
+    expect(view().pace).toEqual({ gapMs: live.pace.gapMs(MFC), floorMs: 3000, ceilingMs: 30000, latched: false, arm: 1, pauses60m: 0, capUsed60m: live.rig.sendsTo(MFC).filter(s => s.at > Date.now() - T0 - HOUR).length, heldMs: 0 });
     const last = live.rig.sendsTo(MFC).at(-1)!.at + T0;
     live.rig.clock.recordSend(MFC, 'pluginRoute', last + 1000); // a send no clock held: 1 s after the last
     report('after a 1 s send: underFloor60m', view().underFloor60m);

@@ -3038,6 +3038,8 @@ export class ScrapeQueue {
     // its pause or stop only adds waiting on top.
     if (errorType === 'rate_limited') {
       this.handleRateLimit();
+      // U2 (R1): a paced figure refused (a 429, a bot check, a parser naming Cloudflare) starts the hold.
+      if (this.pace().isPacedFigure(item.url)) this.pace().noteRefusal(this.hostOf(item.url) as string);
 
       // Log rate limit event for rate-limit analysis
       const isCloudflare = error.message.toLowerCase().includes('cloudflare');

@@ -380,7 +380,7 @@ CREATE TABLE IF NOT EXISTS host_pace_latch (
  */
 const SELECT_LATCHES = `SELECT host,
   CASE WHEN typeof(arm) = 'integer' AND arm BETWEEN 0 AND 9007199254740991 THEN arm ELSE -1 END AS arm,
-  CASE WHEN typeof(latched_at) = 'integer' AND latched_at BETWEEN 0 AND 9007199254740991 THEN latched_at ELSE -1 END AS at
+  CASE WHEN typeof(latched_at) = 'integer' AND latched_at BETWEEN 0 AND 8640000000000000 THEN latched_at ELSE -1 END AS at
   FROM host_pace_latch WHERE typeof(host) = 'text' AND host <> ''`;
 
 /**

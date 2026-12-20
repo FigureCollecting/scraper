@@ -57,6 +57,10 @@ export const PACE = Object.freeze({
   afterPauseMs: 6000,
   latchedGapMs: 7000,
   idleMs: 15 * 60_000,
+  /** R1 ruling: after any refusal of the host, and after the process start, this long at develop's gap or slower. */
+  holdMs: 60 * 60_000,
+  /** The latest time a Date can carry (a saved latch time past it is corrupt). */
+  maxDateMs: 8_640_000_000_000_000,
   slowAnswerMs: 8000,
   retryWaitMs: 10 * 60_000,
 });
@@ -80,6 +84,8 @@ export interface PaceView {
   pauses60m: number;
   /** Sends to the host in the trailing 60 minutes, every caller (the cap is 900). */
   capUsed60m: number;
+  /** What is left of the hold (after a refusal or the start): until 0 the gap stays at 6000 or more. */
+  heldMs: number;
 }
 
 export type PaceOutcome = 'success' | 'failure' | 'neutral';
@@ -173,15 +179,23 @@ interface HostState {
   rungEndsAt: number;
   /** When each pause or stop of the host began (trailing hour). */
   windows: number[];
+  /** The hold: until this monotonic time the gap stays at develop's 6000 or more and never steps down. */
+  holdUntil: number;
+  /** The host's last send, any caller (monotonic; the idle rule). */
+  lastSend: number | undefined;
 }
 
 export interface AdaptivePaceDeps {
+  /**
+   * The clock every elapsed-time rule reads (hold, idle, dwell, ladder): monotonic, so a wall clock set back
+   * cannot skip a rule. Default performance.now (jest's fake timers move it too).
+   */
   now?: () => number;
   /** Where the ladder's pauses are held. */
   cooldown?: Pick<ChallengeCooldown, 'hold'>;
-  /** The host's last send, any caller (the idle rule). */
-  lastSendAt?: (host: string) => number | undefined;
   store?: PaceLatchStore;
+  /** The hold after the start (startAdaptivePace: PACE.holdMs; a bare instance: none). */
+  bootHoldMs?: number;
 }
 
 export class AdaptivePace {
@@ -192,9 +206,10 @@ export class AdaptivePace {
   private readonly now: () => number;
 
   constructor(settings: readonly PaceSetting[] = [], private readonly deps: AdaptivePaceDeps = {}) {
-    this.now = deps.now ?? Date.now;
+    this.now = deps.now ?? (() => performance.now());
+    const holdUntil = this.now() + (deps.bootHoldMs ?? 0);
     for (const setting of settings) {
-      this.hosts.set(setting.host, { setting, latched: false, recent: [], rung: 0, rungEndsAt: -Infinity, windows: [] });
+      this.hosts.set(setting.host, { setting, latched: false, recent: [], rung: 0, rungEndsAt: -Infinity, windows: [], holdUntil, lastSend: undefined });
     }
     // Only ever asked about a covered host (every caller below goes through `state` first).
     this.limiter = new HostRateLimiter(host => {
@@ -236,10 +251,25 @@ export class AdaptivePace {
     const state = this.state(host);
     if (state === undefined) return undefined;
     const key = state.setting.host;
-    const last = this.deps.lastSendAt?.(key);
     const now = this.now();
-    if (last !== undefined && now - last >= PACE.idleMs) this.limiter.holdAtLeast(key, PACE.startMs, now);
+    if (state.lastSend !== undefined && now - state.lastSend >= PACE.idleMs) this.limiter.holdAtLeast(key, PACE.startMs, now);
     return Math.round(this.limiter.currentDelay(key));
+  }
+
+  /** A request to the covered host left (HostClock's observer, every caller): the idle rule's clock. */
+  noteSend(host: string): void {
+    const state = this.state(host);
+    if (state !== undefined) state.lastSend = this.now();
+  }
+
+  private held(state: HostState): boolean {
+    return this.now() < state.holdUntil;
+  }
+
+  /** A refusal of the host (a 429 from any caller, a bot check, a 403 page, a parser naming Cloudflare): the hold restarts. */
+  noteRefusal(host: string): void {
+    const state = this.state(host);
+    if (state !== undefined) state.holdUntil = this.now() + PACE.holdMs;
   }
 
   /**
@@ -251,7 +281,8 @@ export class AdaptivePace {
     if (state === undefined) return baseMs;
     if (state.latched) return Math.max(PACE.latchedGapMs, baseMs);
     if (url === undefined || !isFigurePage(url)) return baseMs;
-    return this.gapMs(host) as number;
+    const gap = this.gapMs(host) as number;
+    return this.held(state) ? Math.max(gap, PACE.startMs) : gap;
   }
 
   /** The cap for the host: 900 sends in any 60 minutes, or undefined (no cap). */
@@ -271,7 +302,8 @@ export class AdaptivePace {
     const failed = outcome === 'failure';
     state.recent.push({ figure, failed });
     if (state.recent.length > PACE.ladderAnswers) state.recent.shift();
-    if (outcome === 'success') this.limiter.recordSuccess(key, now);
+    // During the hold a success earns nothing: no run is banked toward a step down.
+    if (outcome === 'success' && !this.held(state)) this.limiter.recordSuccess(key, now);
     if (!failed) return;
     if (firstAttempt) this.limiter.recordRateLimited(key, now);
     const figures = new Set(state.recent.filter(a => a.failed).map(a => a.figure));
@@ -294,6 +326,7 @@ export class AdaptivePace {
     if (state === undefined) return;
     const key = state.setting.host;
     const now = this.now();
+    if (kind === 'refusal' || kind === 'bot-check') this.noteRefusal(key);
     if (kind === 'refusal') {
       // A 429 from any caller (an image, a list page, a lookup) is one failure of the host. The queue's own
       // figure answer is counted by noteAnswer under the first-failure rule, so it is skipped here.
@@ -333,15 +366,18 @@ export class AdaptivePace {
   /** Take over a saved latch (startup): it holds only while the arm matches; an unreadable arm holds too. */
   restoreLatch(saved: SavedLatch): boolean {
     const state = this.state(saved.host);
-    if (state === undefined || (saved.arm !== state.setting.arm && saved.arm >= 0)) return false;
+    // Fail closed: an unreadable arm or time latches whatever the variable says.
+    const readable = saved.arm >= 0 && saved.at >= 0;
+    if (state === undefined || (readable && saved.arm !== state.setting.arm)) return false;
     state.latched = true;
     return true;
   }
 
   /** The covered host's `pace` block, with the sends of the trailing hour the clock counted. */
-  view(host: string, now: number, capUsed: number): PaceView | undefined {
+  view(host: string, _wallNow: number, capUsed: number): PaceView | undefined {
     const state = this.state(host);
     if (state === undefined) return undefined;
+    const now = this.now();
     return {
       gapMs: this.gapMs(host) as number,
       floorMs: state.setting.floorMs,
@@ -350,6 +386,7 @@ export class AdaptivePace {
       arm: state.setting.arm,
       pauses60m: state.windows.filter(at => now - at < PACE.capWindowMs).length,
       capUsed60m: capUsed,
+      heldMs: Math.max(0, Math.round(state.holdUntil - now)),
     };
   }
 }
@@ -366,47 +403,100 @@ export interface StartAdaptivePaceOptions {
   pauseCovers: (host: string) => boolean;
   /** Blocking budgets to check besides the catalog's (e.g. /lookup's): a host one of them would not wait for stays off. */
   budgets?: ReadonlyArray<{ budgetMs: number; minFetchMs: number }>;
+  /** The pace's monotonic clock (default performance.now). */
   now?: () => number;
+  /** The hold after the start (default PACE.holdMs: the start counts as a refusal). */
+  bootHoldMs?: number;
 }
+
+type Started = { pace: AdaptivePace; lines: string[]; warnings: string[] };
 
 /**
  * Read the variable, keep the hosts that meet every requirement, take over their saved latches, and bind the
  * pace to the clock (cap, observer) and to the cooldown (windows). Returns the boot lines and warnings.
+ * Never throws: a failure inside starts every named host LATCHED if a latch is saved or cannot be read, else off.
  */
-export function startAdaptivePace(o: StartAdaptivePaceOptions): { pace: AdaptivePace; lines: string[]; warnings: string[] } {
+export function startAdaptivePace(o: StartAdaptivePaceOptions): Started {
   const read = parseAdaptivePace(o.raw);
+  try {
+    return startPace(o, read);
+  } catch (error) {
+    let latches: SavedLatch[] | undefined;
+    try {
+      latches = o.store.latches?.() ?? [];
+    } catch {
+      latches = undefined;
+    }
+    const latched = read.settings.filter(s => latches === undefined || latches.some(l => normalizeClockHost(l.host) === s.host));
+    const pace = latched.length === 0 ? PACE_OFF : new AdaptivePace(latched, { now: o.now });
+    for (const s of latched) pace.restoreLatch({ host: s.host, arm: -1, at: -1 });
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      pace,
+      lines: [],
+      warnings: [
+        ...read.warnings,
+        `[PACE] WARN ${ADAPTIVE_PACE_ENV} failed to start (${detail.slice(0, 200)}); ` +
+          (latched.length === 0 ? 'no latch saved: the fixed gap' : `latched at ${PACE.latchedGapMs} ms: ${latched.map(s => s.host).join(', ')}`),
+      ],
+    };
+  }
+}
+
+/** A saved latch's time for a log line, or a word when it cannot be one. */
+function latchTime(at: number): string {
+  return at >= 0 && at <= PACE.maxDateMs ? new Date(at).toISOString() : 'an unreadable time';
+}
+
+function startPace(o: StartAdaptivePaceOptions, read: ReturnType<typeof parseAdaptivePace>): Started {
   const warnings = [...read.warnings];
   const off = (host: string, why: string) => warnings.push(`[PACE] WARN ${host}: ${why}; its pace stays the fixed one`);
+  // S1: list pages and lookups must wait for the clock at the LARGEST floor the pace can give them (the latch).
+  const tooTight = (host: string) => {
+    const worst = Math.max(o.clock.floorFor(host) ?? 0, PACE.latchedGapMs) + o.clock.jitterMsFor(host);
+    return [{ budgetMs: resolveCatalogStoreTimeoutMs(process.env), minFetchMs: undefined as number | undefined }, ...(o.budgets ?? [])]
+      .some(b => worst > o.clock.ceilingMs(b.budgetMs, b.minFetchMs));
+  };
   const kept: PaceSetting[] = [];
   for (const setting of read.settings) {
     const { host } = setting;
     if (!o.clock.inScope(host)) off(host, 'not in SCRAPE_HOST_CLOCK');
     else if (!o.pauseCovers(host)) off(host, 'not in SCRAPE_HOST_PAUSE');
     else if (!o.store.durable) off(host, 'the queue store is not durable, so a latch would not survive a restart');
-    else if ([{ budgetMs: resolveCatalogStoreTimeoutMs(process.env) }, ...(o.budgets ?? [])].some(b => o.clock.blockingRole(host, b.budgetMs, 'minFetchMs' in b ? b.minFetchMs : undefined) !== 'clocked')) {
-      off(host, 'list pages or lookups to it would be sent at once, they do not wait for the clock (CATALOG_STORE_TIMEOUT_MS, LOOKUP_STORE_TIMEOUT_MS)');
+    else if (tooTight(host)) {
+      off(host, `list pages or lookups to it would be sent at once at ${PACE.latchedGapMs} ms, they would not wait for the clock (CATALOG_STORE_TIMEOUT_MS, LOOKUP_STORE_TIMEOUT_MS)`);
     } else kept.push(setting);
   }
   if (kept.length === 0) {
+    // S2: a bot check is saved as a latch even with the pace off, so switching it on later honours it. A store
+    // write only: nothing paces differently. The arm is the variable's, or 1 (the first arm) when it names none.
+    const armOf = (host: string) => read.settings.find(s => s.host === normalizeClockHost(host))?.arm ?? 1;
+    o.cooldown.setWindowListener((host, kind) => {
+      if (kind !== 'bot-check' || !(o.pauseCovers(host) || read.settings.some(s => s.host === normalizeClockHost(host)))) return;
+      try {
+        o.store.saveLatch?.(normalizeClockHost(host), armOf(host), Date.now());
+      } catch {
+        // Bookkeeping only.
+      }
+    });
     return { pace: PACE_OFF, lines: [`[PACE] ${ADAPTIVE_PACE_ENV} off: every host keeps its fixed gap`], warnings };
   }
-  const pace = new AdaptivePace(kept, { now: o.now, cooldown: o.cooldown, lastSendAt: host => o.clock.lastSendAt(host), store: o.store });
+  const pace = new AdaptivePace(kept, { now: o.now, cooldown: o.cooldown, store: o.store, bootHoldMs: o.bootHoldMs ?? PACE.holdMs });
   const lines = kept.map(
     s =>
       `[PACE] ${s.host}: figure pages paced from ${Math.max(PACE.startMs, s.floorMs)} ms, between ${s.floorMs} and ${s.ceilingMs} ms, ` +
-      `at most ${PACE.sendCap} sends an hour (arm ${s.arm})`,
+      `at most ${PACE.sendCap} sends an hour (arm ${s.arm}); the first ${PACE.holdMs / 60_000} min and the hour after any refusal at ${PACE.startMs} ms or more`,
   );
-  let saved: SavedLatch[] = [];
+  let saved: SavedLatch[] | undefined;
   try {
     saved = o.store.latches?.() ?? [];
   } catch {
-    saved = [];
+    saved = undefined; // fail closed below
   }
-  for (const latch of saved) {
+  for (const latch of saved ?? kept.map(s => ({ host: s.host, arm: -1, at: -1 }))) {
     if (!pace.restoreLatch(latch)) continue;
-    const since = latch.at >= 0 ? new Date(latch.at).toISOString() : 'an unreadable time';
-    const line = `[PACE] ${normalizeClockHost(latch.host)} latched at ${PACE.latchedGapMs} ms since ${since} (arm ${latch.arm >= 0 ? latch.arm : 'unreadable'}); re-arm by changing the arm number`;
-    warnings.push(line);
+    const arm = latch.arm >= 0 ? latch.arm : 'unreadable';
+    warnings.push(`[PACE] ${normalizeClockHost(latch.host)} latched at ${PACE.latchedGapMs} ms since ${latchTime(latch.at)} (arm ${arm}); re-arm by changing the arm number`);
   }
   o.clock.setPace(pace);
   o.cooldown.setWindowListener((host, kind) => pace.noteWindow(host, kind));
