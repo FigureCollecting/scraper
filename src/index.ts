@@ -14,7 +14,7 @@ import { getChallengeCooldown } from './services/challengeCooldown.js';
 import { getCfCookieStore } from './services/cookieJar.js';
 import { getHostClock, startHostClockSummary } from './services/hostClock.js';
 import { hostPause } from './services/hostPause.js';
-import { ADAPTIVE_PACE_ENV, startAdaptivePace } from './services/adaptivePace.js';
+import { ADAPTIVE_PACE_ENV, LATCH_RELEASE_ENV, startAdaptivePace } from './services/adaptivePace.js';
 import { getMaxPagesGuard } from './services/maxPagesGuard.js';
 import { announcePoolDispatch, getPoolDispatch } from './services/poolDispatch.js';
 import { LOOKUP_MIN_FETCH_MS, resolveLookupStoreTimeoutMs } from './driver/assembleLookup.js';
@@ -165,6 +165,7 @@ async function startServer(): Promise<void> {
         store: queueStore,
         pauseCovers: host => hostPause().covers(host),
         budgets: [lookupBudget],
+        releaseToken: process.env[LATCH_RELEASE_ENV],
       });
       for (const warning of pace.warnings) console.warn(warning);
       for (const line of pace.lines) console.log(line);

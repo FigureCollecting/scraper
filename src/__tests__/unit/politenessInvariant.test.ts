@@ -27,7 +27,9 @@ describe('politeness invariant', () => {
 
   it.each([
     // The host clock: per-host floors, caps, windows and the send block itself.
-    ['hostClock.ts', '62bfb76ffba37c41e5ab53594a1a4b8c6580f8d8745d38945e32f49a40bed8b4'],
+    // U2 (SCRAPE_ADAPTIVE_PACE, off by default): the pace's cap, applied floors and observer view; the unused
+    // lastSendAt removed (MFC-RATE2 round 2, N2). Reviewed under MFC-RATE2 U2 rounds 1-2.
+    ['hostClock.ts', 'ccc69d58eaf9d965ea947d54548f5302f5a25ac30a663c95eca3119a3d65ac12'],
     ['hostClockSend.ts', 'b5c780851554aad2d88131ccf15b448ba43aa431e3f37e1b5d849ae90de13af0'],
     // The cooldown windows, their doubling ladder, the 6 h ceiling and BROWSER_LANE_MIN_WINDOW_MS.
     ['challengeCooldown.ts', 'd3213ce07eda13a5f2286293570633023321c86d293850f9546e0a3d87bcd519'],

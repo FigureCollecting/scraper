@@ -68,6 +68,7 @@ interface PaceRigOptions {
   startAt?: number;
   /** The hold after the process start; the rule tests run without it (0) unless they test it. */
   bootHoldMs?: number;
+  releaseToken?: string;
 }
 
 function paceRig(o: PaceRigOptions = {}): PaceRig {
@@ -95,6 +96,7 @@ function paceRig(o: PaceRigOptions = {}): PaceRig {
     store,
     pauseCovers: host => hostPause().covers(host),
     bootHoldMs: 'bootHoldMs' in o ? o.bootHoldMs : 0, // undefined: startAdaptivePace's default (60 min)
+    ...(o.releaseToken !== undefined ? { releaseToken: o.releaseToken } : {}),
   });
   pace = started.pace;
   rig.queue.setAdaptivePace(pace);
@@ -200,7 +202,7 @@ describe('the switch', () => {
     process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
     const on = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock: clockOf(MFC), cooldown, store: durable, pauseCovers: () => true });
     expect(on.pace.covers(MFC)).toBe(true);
-    expect(on.lines.join('\n')).toMatch(/\[PACE\] myfigurecollection\.net: figure pages paced from 6000 ms, between 3000 and 30000 ms, at most 900 sends an hour \(arm 1\)/);
+    expect(on.lines.join('\n')).toMatch(/\[PACE\] myfigurecollection\.net: figure pages paced from 6000 ms, between 3000 and 30000 ms, at most 900 sends an hour; the first 60 min and the hour after any refusal at 6000 ms or more/);
   });
 });
 
@@ -218,7 +220,7 @@ describe('the edges of the switch and the store', () => {
       expect(p.view('other.test', 0, 0)).toBeUndefined();
       p.noteAnswer('other.test', '1', true, 'failure');
       p.noteWindow('other.test', 'bot-check');
-      expect(p.restoreLatch({ host: 'other.test', arm: 1, at: 0 })).toBe(false);
+      expect(p.restoreLatch({ host: 'other.test', at: 0, raw: '0' })).toBe(false);
     }
     expect(pace.gapMs(MFC)).toBe(6000); // nothing above reached MFC
     expect(paceOutcomeOf({ status: 200, ms: 100, waited: true })).toBe('failure'); // no body at all is an empty page
@@ -243,7 +245,7 @@ describe('the edges of the switch and the store', () => {
     expect(bare.pace.view(MFC, 0, 0)?.latched).toBe(false);
     const unreadable = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store: { durable: true, latches: () => { throw new Error('disk'); } }, pauseCovers: () => true });
     expect(unreadable.pace.view(MFC, 0, 0)?.latched).toBe(true);
-    expect(unreadable.warnings.join('\n')).toMatch(/latched at 7000 ms since an unreadable time \(arm unreadable\)/);
+    expect(unreadable.warnings.join('\n')).toMatch(/latched at 7000 ms since an unreadable time; release only with SCRAPE_PACE_LATCH_RELEASE=/);
     const saveFails = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store: { durable: true, latches: () => [], saveLatch: () => { throw new Error('disk'); } }, pauseCovers: () => true });
     saveFails.pace.noteWindow(MFC, 'bot-check'); // a save that throws still latches in memory
     expect(saveFails.pace.view(MFC, 0, 0)?.latched).toBe(true);
@@ -257,13 +259,13 @@ describe('the edges of the switch and the store', () => {
     db.prepare("INSERT INTO host_pace_latch (host, arm, latched_at) VALUES (?, 'x', 9e18)").run(MFC);
     db.close();
     const store = durableStore(dir);
-    expect(store.latches?.()).toEqual([{ host: MFC, arm: -1, at: -1 }]);
+    expect(store.latches?.()).toEqual([{ host: MFC, at: -1, raw: '9000000000000000000' }]);
     const clock = new HostClock(parseHostClockScope(MFC), MFC);
     clock.setFloorSource(() => 6000);
     const started = startAdaptivePace({ raw: `${MFC}=3000:30000@7`, clock, cooldown: new ChallengeCooldown(), store, pauseCovers: () => true });
     report('corrupt row', started.warnings);
     expect(started.pace.view(MFC, 0, 0)?.latched).toBe(true);
-    expect(started.warnings.join('\n')).toMatch(/latched at 7000 ms since an unreadable time \(arm unreadable\)/);
+    expect(started.warnings.join('\n')).toMatch(/latched at 7000 ms since an unreadable time; release only with SCRAPE_PACE_LATCH_RELEASE=myfigurecollection\.net@9000000000000000000/);
   });
 
   it('a clean held page whose parsing fails on our side is neutral: no step down', async () => {
@@ -572,13 +574,13 @@ describe('U2-9: a bot check latches 7000 ms until re-armed', () => {
     expect(next - checkAt).toBeGreaterThanOrEqual(30 * MIN);
     expect(after.length).toBeGreaterThan(50);
     expect(Math.min(...after)).toBeGreaterThanOrEqual(7000);
-    expect(live.pace.view(MFC, Date.now(), 0)).toMatchObject({ latched: true, arm: 1 });
+    expect(live.pace.view(MFC, Date.now(), 0)).toMatchObject({ latched: true });
     stopRig(live);
     live.store.close();
     stores.splice(stores.indexOf(live.store), 1);
 
     live = paceRig({ dir, raw: `${MFC}=4000:30000@1` }); // only the floor changed: still latched
-    expect(live.warnings.join('\n')).toMatch(/latched at 7000 ms since .* \(arm 1\)/);
+    expect(live.warnings.join('\n')).toMatch(/latched at 7000 ms since .*; release only with SCRAPE_PACE_LATCH_RELEASE=myfigurecollection\.net@\d+/);
     for (let i = 1; i <= 200; i++) live.rig.enqueue(itemUrl(i));
     await advance(20 * MIN, 2000);
     const restarted = gapsOf(live.rig.sendsTo(MFC));
@@ -588,8 +590,15 @@ describe('U2-9: a bot check latches 7000 ms until re-armed', () => {
     live.store.close();
     stores.splice(stores.indexOf(live.store), 1);
 
-    live = paceRig({ dir, raw: `${MFC}=4000:30000@2` }); // re-armed by hand
-    expect(live.pace.view(MFC, Date.now(), 0)).toMatchObject({ latched: false, arm: 2, gapMs: 6000 });
+    live = paceRig({ dir, raw: `${MFC}=4000:30000@2` }); // a new arm (the old re-arm): still latched (R2, L1)
+    expect(live.pace.view(MFC, Date.now(), 0)).toMatchObject({ latched: true });
+    const token = `${MFC}@${live.store.latches?.()[0].raw}`;
+    stopRig(live);
+    live.store.close();
+    stores.splice(stores.indexOf(live.store), 1);
+
+    live = paceRig({ dir, raw: `${MFC}=4000:30000@2`, releaseToken: token }); // the operator's exact token
+    expect(live.pace.view(MFC, Date.now(), 0)).toMatchObject({ latched: false, latchedAt: null, gapMs: 6000 });
     for (let i = 1; i <= 200; i++) live.rig.enqueue(itemUrl(i));
     await advance(20 * MIN, 2000);
     const rearmed = gapsOf(live.rig.sendsTo(MFC));
@@ -743,10 +752,13 @@ describe('R1 rulings: the hold, the boot hold, fail closed, S1, S2, S4, X02', ()
       db.close();
       const started = startAdaptivePace({ raw: `${MFC}=3000:30000@7`, clock: clockOf(), cooldown: new ChallengeCooldown(), store: durableStore(dir), pauseCovers: () => true });
       expect([at, started.pace.view(MFC, 0, 0)?.latched]).toEqual([at, true]);
+      // Read as unreadable by the store itself, not by the start failing on it (no "failed to start").
+      expect([at, started.warnings.join('\n')]).toEqual([at, expect.stringMatching(/since an unreadable time; release only/)]);
+      expect(started.warnings.join('\n')).not.toMatch(/failed to start/);
     }
     const throwing = clockOf();
     throwing.setPace = () => { throw new Error('injected'); };
-    for (const latches of [() => [{ host: MFC, arm: 1, at: 0 }], () => { throw new Error('disk'); }]) {
+    for (const latches of [() => [{ host: MFC, at: 0, raw: '0' }], () => { throw new Error('disk'); }]) {
       const started = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock: throwing, cooldown: new ChallengeCooldown(), store: { durable: true, latches } as any, pauseCovers: () => true });
       expect(started.pace.floorMs(MFC, itemUrl(1), 6000)).toBe(PACE.latchedGapMs);
       expect(started.warnings.join('\n')).toMatch(/failed to start.*latched/);
@@ -775,7 +787,7 @@ describe('R1 rulings: the hold, the boot hold, fail closed, S1, S2, S4, X02', ()
       expect(off.pace.covers(MFC)).toBe(false);
     }
     cooldown.open(MFC, 'challenge page', 'impersonate');
-    expect(store.latches?.()).toEqual([expect.objectContaining({ host: MFC, arm: 1 })]);
+    expect(store.latches?.()).toEqual([expect.objectContaining({ host: MFC })]);
     const on = startAdaptivePace({ raw: `${MFC}=3000:30000@1`, clock, cooldown: new ChallengeCooldown(), store, pauseCovers: () => true });
     expect(on.pace.view(MFC, 0, 0)?.latched).toBe(true);
   });
@@ -824,6 +836,124 @@ describe('R1 rulings: the hold, the boot hold, fail closed, S1, S2, S4, X02', ()
     const ones = live.rig.sendsTo(MFC).filter(s => s.url.endsWith('/item/1'));
     report('pooled: sends of the failed figure (ms)', ones.map(s => s.at));
     expect(ones).toHaveLength(1);
+  });
+});
+
+describe('R2 (L1): the latch has no arm; only an exact operator token releases it', () => {
+  const clockOf = () => { const c = new HostClock(parseHostClockScope(MFC), MFC); c.setFloorSource(() => 6000); return c; };
+  /** The stored latch time as text, read straight from the file (what the operator copies into the token). */
+  const storedAt = (dir: string): string[] => {
+    const db = new DatabaseSync(path.join(dir, QUEUE_DB_FILE));
+    const rows = db.prepare('SELECT CAST(latched_at AS TEXT) AS t FROM host_pace_latch').all() as Array<{ t: string }>;
+    db.close();
+    return rows.map(r => r.t);
+  };
+  const start = (raw: string | undefined, dir: string, cooldown = new ChallengeCooldown(), releaseToken?: string) =>
+    startAdaptivePace({ raw, clock: clockOf(), cooldown, store: durableStore(dir), pauseCovers: () => true, ...(releaseToken !== undefined ? { releaseToken } : {}) } as any);
+
+  beforeEach(() => { process.env.CATALOG_STORE_TIMEOUT_MS = '60000'; });
+
+  it('C3: @2 in force, the variable unset (the undo), a bot check, then @2 again: LATCHED', () => {
+    const dir = tempDir();
+    const a = start(`${MFC}=3000:30000@2`, dir);
+    expect(a.pace.view(MFC, 0, 0)?.latched).toBe(false);
+    const cooldown = new ChallengeCooldown();
+    start(undefined, dir, cooldown);
+    cooldown.open(MFC, 'challenge page', 'impersonate');
+    const b = start(`${MFC}=3000:30000@2`, dir);
+    expect(b.pace.view(MFC, 0, 0)?.latched).toBe(true);
+    expect(b.pace.floorMs(MFC, itemUrl(1), 6000)).toBe(PACE.latchedGapMs);
+  });
+
+  it('C4: an invalid edit naming @2 while the bot check happens, then fixed: LATCHED', () => {
+    const dir = tempDir();
+    const cooldown = new ChallengeCooldown();
+    start(`${MFC}=3000:30s@2`, dir, cooldown);
+    cooldown.open(MFC, 'challenge page', 'impersonate');
+    expect(start(`${MFC}=3000:30000@2`, dir).pace.view(MFC, 0, 0)?.latched).toBe(true);
+  });
+
+  it('a latch holds at 7000 whatever the variable says: another arm, unset, off, invalid', () => {
+    const dir = tempDir();
+    const cooldown = new ChallengeCooldown();
+    start(`${MFC}=3000:30000@1`, dir, cooldown);
+    cooldown.open(MFC, 'challenge page', 'impersonate');
+    for (const raw of [`${MFC}=3000:30000@2`, `${MFC}=3000:30000@9`, undefined, 'off', `${MFC}=fast`]) {
+      const s = start(raw, dir);
+      expect([raw, s.pace.floorMs(MFC, itemUrl(1), 6000), s.pace.floorMs(MFC, undefined, 6000)]).toEqual([raw, PACE.latchedGapMs, PACE.latchedGapMs]);
+    }
+  });
+
+  it('only the exact token releases; a typo, a partial, another host or an older latch\'s token does not', () => {
+    const dir = tempDir();
+    const cooldown = new ChallengeCooldown();
+    start(`${MFC}=3000:30000@1`, dir, cooldown);
+    jest.useFakeTimers();
+    jest.setSystemTime(T0);
+    cooldown.open(MFC, 'challenge page', 'impersonate');
+    const [first] = storedAt(dir);
+    expect(first).toBe(String(T0));
+    for (const token of ['', `${MFC}`, `${MFC}@`, `${MFC}@${first}0`, `${MFC}@${Number(first) + 1}`, `other.test@${first}`, ` ${MFC}@${first.slice(0, -1)}`]) {
+      const s = start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), token);
+      expect([token, s.pace.view(MFC, 0, 0)?.latched]).toEqual([token, true]);
+    }
+    const typo = start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), `${MFC}@${Number(first) - 1}`);
+    expect(typo.warnings.join('\n')).toMatch(/SCRAPE_PACE_LATCH_RELEASE matches no saved latch; nothing released/);
+    // The store itself removes only the exact stored text: a time 1 ms off, or the same time for another host, stays.
+    const direct = durableStore(dir);
+    expect([direct.releaseLatch?.(MFC, String(Number(first) - 1)), direct.releaseLatch?.(MFC, String(Number(first) + 1)), direct.releaseLatch?.('other.test', first)]).toEqual([false, false, false]);
+    expect(storedAt(dir)).toEqual([first]);
+    // A newer bot check: the token for the first latch no longer matches.
+    jest.setSystemTime(T0 + MIN);
+    cooldown.open(MFC, 'challenge page', 'impersonate');
+    expect(start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), `${MFC}@${first}`).pace.view(MFC, 0, 0)?.latched).toBe(true);
+    const [second] = storedAt(dir);
+    const released = start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), `${MFC.toUpperCase()}@${second}`);
+    expect(released.pace.view(MFC, 0, 0)?.latched).toBe(false);
+    expect(released.lines.join('\n')).toMatch(new RegExp(`latch on ${MFC.replace(/\./g, '\\.')} released \\(latched at ${second}\\)`));
+    expect(storedAt(dir)).toEqual([]);
+    expect(start(`${MFC}=3000:30000@1`, dir).pace.view(MFC, 0, 0)?.latched).toBe(false); // stays released after the token is gone
+  });
+
+  it('with the pace on, a bot check on another pause host is still saved, and that host starts latched next time', () => {
+    const dir = tempDir();
+    const cooldown = new ChallengeCooldown();
+    start(`${MFC}=3000:30000@1`, dir, cooldown);
+    cooldown.open('other.test', 'challenge page', 'impersonate');
+    cooldown.open('other.test', 'stop', 'impersonate'); // a 'stop' is no bot check: no second row
+    expect(durableStore(dir).latches?.().map(l => l.host)).toEqual(['other.test']);
+    const next = start(`${MFC}=3000:30000@1`, dir);
+    expect([next.pace.view(MFC, 0, 0)?.latched, next.pace.floorMs('other.test', undefined, 1000)]).toEqual([false, PACE.latchedGapMs]);
+  });
+
+  it('a corrupt row latches with every variable, and is released only by a token naming its stored text exactly', () => {
+    const dir = tempDir();
+    durableStore(dir).close();
+    const db = new DatabaseSync(path.join(dir, QUEUE_DB_FILE));
+    db.prepare("INSERT INTO host_pace_latch (host, arm, latched_at) VALUES (?, 'x', 'junk')").run(MFC);
+    db.close();
+    for (const raw of [`${MFC}=3000:30000@1`, undefined]) expect(start(raw, dir).pace.floorMs(MFC, itemUrl(1), 6000)).toBe(PACE.latchedGapMs);
+    expect(start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), `${MFC}@-1`).pace.view(MFC, 0, 0)?.latched).toBe(true);
+    expect(start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), `${MFC}@junk`).pace.view(MFC, 0, 0)?.latched).toBe(false);
+  });
+
+  it.each([[0, 100], [1000, 100], [3000, 100], [10_000, 100], [0, 85], [0, 75]])('N1: restart %i ms after a stop at %i min: the busiest 60 minutes stay at or under 900', async (delay, atMin) => {
+    const dir = tempDir();
+    live = paceRig({ dir, latencyMs: 300, bootHoldMs: undefined as any });
+    for (let i = 1; i <= 4000; i++) live.rig.enqueue(itemUrl(i));
+    await advance(atMin * MIN, 2000);
+    const first = live.rig.sendsTo(MFC).map(s => s.at);
+    stopRig(live);
+    live.store.close();
+    stores.splice(stores.indexOf(live.store), 1);
+    live = paceRig({ dir, latencyMs: 300, startAt: T0 + atMin * MIN + delay, bootHoldMs: undefined as any });
+    for (let i = 5001; i <= 9000; i++) live.rig.enqueue(itemUrl(i));
+    await advance(70 * MIN, 2000);
+    const second = live.rig.sendsTo(MFC).map(s => s.at);
+    const all = [...first, ...second].sort((a, b) => a - b);
+    report(`N1 restart +${delay} ms at ${atMin} min: last-before to first-after (ms), busiest 60 min across`, [second[0] - first[first.length - 1], maxInWindow(all, HOUR)]);
+    expect(second[0] - (atMin * MIN + delay)).toBeGreaterThanOrEqual(PACE.startMs);
+    expect(maxInWindow(all, HOUR)).toBeLessThanOrEqual(PACE.sendCap);
   });
 });
 
@@ -901,7 +1031,7 @@ describe('U2-12 and U2-14: restart and the observer', () => {
     expect(Math.min(...gaps)).toBeLessThan(5000); // fast gaps were sent
     expect(live.pace.gapMs(MFC)).toBeGreaterThan(4000); // and the gap is up again now
     expect(view().underFloor60m).toBe(0);
-    expect(view().pace).toEqual({ gapMs: live.pace.gapMs(MFC), floorMs: 3000, ceilingMs: 30000, latched: false, arm: 1, pauses60m: 0, capUsed60m: live.rig.sendsTo(MFC).filter(s => s.at > Date.now() - T0 - HOUR).length, heldMs: 0 });
+    expect(view().pace).toEqual({ gapMs: live.pace.gapMs(MFC), floorMs: 3000, ceilingMs: 30000, latched: false, latchedAt: null, pauses60m: 0, capUsed60m: live.rig.sendsTo(MFC).filter(s => s.at > Date.now() - T0 - HOUR).length, heldMs: 0 });
     const last = live.rig.sendsTo(MFC).at(-1)!.at + T0;
     live.rig.clock.recordSend(MFC, 'pluginRoute', last + 1000); // a send no clock held: 1 s after the last
     report('after a 1 s send: underFloor60m', view().underFloor60m);

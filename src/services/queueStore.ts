@@ -297,9 +297,11 @@ export interface ScrapeQueueStore {
   saveTrial(host: string, owed: boolean): void;
   /** Keep a host's run of plain 429s; 0 drops it. */
   saveRefusals(host: string, count: number): void;
-  /** SCRAPE_ADAPTIVE_PACE's latch (`host_pace_latch`): set for `host` under `arm` at `at`. Optional: a store without it keeps none. */
-  saveLatch?(host: string, arm: number, at: number): void;
-  /** The saved latches (an unreadable arm or time reads -1). */
+  /** SCRAPE_ADAPTIVE_PACE's latch (`host_pace_latch`): set (or moved) for `host` at `at`. Optional: a store without it keeps none. */
+  saveLatch?(host: string, at: number): void;
+  /** Remove `host`'s latch whose stored time reads exactly `raw` (the release token); true if one was removed. */
+  releaseLatch?(host: string, raw: string): boolean;
+  /** The saved latches (an unreadable time reads -1; `raw` is the stored text). */
   latches?(): SavedLatch[];
   /** Startup reconciliation. Also flips expired leases to pending and drops expired cooldowns. */
   restore(now: number): RestoredQueue;
@@ -367,7 +369,7 @@ CREATE TABLE IF NOT EXISTS host_refusals (
   count INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS host_pace_latch (
-  -- SCRAPE_ADAPTIVE_PACE (U2): a bot check set the host to 7000 ms under this arm number.
+  -- SCRAPE_ADAPTIVE_PACE (U2): a bot check set the host to 7000 ms at latched_at (arm: unused, written 0).
   host       TEXT PRIMARY KEY,
   arm        INTEGER NOT NULL,
   latched_at INTEGER NOT NULL
@@ -375,12 +377,13 @@ CREATE TABLE IF NOT EXISTS host_pace_latch (
 `;
 
 /**
- * Saved latches, read so that a corrupt row still latches: an arm or a time that is not a whole number in
- * range reads as -1 (an unreadable arm holds whatever the variable says; it never throws, see VALID_PAUSE).
+ * Saved latches. Every row latches its host: a time that is not a whole number in range reads as -1 and the row
+ * still counts; it never throws (see VALID_PAUSE). `raw` is the stored time as text, what a release token must
+ * name exactly. The `arm` column stays for older files and is neither written (0) nor read.
  */
 const SELECT_LATCHES = `SELECT host,
-  CASE WHEN typeof(arm) = 'integer' AND arm BETWEEN 0 AND 9007199254740991 THEN arm ELSE -1 END AS arm,
-  CASE WHEN typeof(latched_at) = 'integer' AND latched_at BETWEEN 0 AND 8640000000000000 THEN latched_at ELSE -1 END AS at
+  CASE WHEN typeof(latched_at) = 'integer' AND latched_at BETWEEN 0 AND 8640000000000000 THEN latched_at ELSE -1 END AS at,
+  COALESCE(CAST(latched_at AS TEXT), '') AS raw
   FROM host_pace_latch WHERE typeof(host) = 'text' AND host <> ''`;
 
 /**
@@ -711,10 +714,11 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
     removeRefusals: db.prepare('DELETE FROM host_refusals WHERE host = ?'),
     selRefusals: db.prepare(`SELECT host, count FROM host_refusals WHERE ${VALID_REFUSAL}`),
     saveLatch: db.prepare(
-      `INSERT INTO host_pace_latch (host, arm, latched_at) VALUES (?,?,?)
-       ON CONFLICT(host) DO UPDATE SET arm = excluded.arm, latched_at = excluded.latched_at`
+      `INSERT INTO host_pace_latch (host, arm, latched_at) VALUES (?,0,?)
+       ON CONFLICT(host) DO UPDATE SET latched_at = excluded.latched_at`
     ),
     selLatches: db.prepare(SELECT_LATCHES),
+    releaseLatch: db.prepare("DELETE FROM host_pace_latch WHERE host = ? AND COALESCE(CAST(latched_at AS TEXT), '') = ?"),
     hasKey: db.prepare('SELECT 1 AS hit FROM queue_items WHERE mfc_id = ? LIMIT 1'),
     selKey: db.prepare('SELECT * FROM queue_items WHERE mfc_id = ? ORDER BY enqueued_at ASC LIMIT 1'),
     setPriority: db.prepare('UPDATE queue_items SET priority = ?, class_entered_at = COALESCE(?, class_entered_at) WHERE id = ?'),
@@ -1080,12 +1084,18 @@ function openSqliteStore(opts: OpenQueueStoreOptions, onUnknownLane: (value: str
       }, { ...NO_COUNTS });
     },
 
-    saveLatch(host: string, arm: number, at: number): void {
-      write(() => stmt.saveLatch.run(normalizeHost(host), arm, at));
+    saveLatch(host: string, at: number): void {
+      write(() => stmt.saveLatch.run(normalizeHost(host), at));
+    },
+
+    releaseLatch(host: string, raw: string): boolean {
+      let removed = false;
+      write(() => { removed = Number(stmt.releaseLatch.run(host, raw).changes) > 0; });
+      return removed;
     },
 
     latches(): SavedLatch[] {
-      return read(() => (stmt.selLatches.all() as unknown as SavedLatch[]).map((r) => ({ host: r.host, arm: Number(r.arm), at: Number(r.at) })), []);
+      return read(() => (stmt.selLatches.all() as unknown as SavedLatch[]).map((r) => ({ host: r.host, at: Number(r.at), raw: String(r.raw) })), []);
     },
 
     clearAll(): void {

@@ -381,11 +381,6 @@ export class HostClock {
     this.pace = pace;
   }
 
-  /** The host's last observed send (any caller), or undefined if it never sent. */
-  lastSendAt(host: string): number | undefined {
-    return this.lastObserved.get(normalizeClockHost(host));
-  }
-
   /** When the cap lets the host send again: 60 minutes after its cap-th last send; -Infinity with no cap or room left. */
   private capOpensAt(key: string): number {
     const cap = this.pace?.sendCap(key);

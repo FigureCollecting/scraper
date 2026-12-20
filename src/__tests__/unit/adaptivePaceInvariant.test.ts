@@ -74,6 +74,7 @@ describe.each(Object.entries(KINDS))('%s, the pace on', (name, kind) => {
     const was = base[`deployed: ${name}`].other;
     expect(on).toBe(true);
     expect(sends.other.map(([, what]) => what).sort()).toEqual(was.map(([, what]) => what).sort());
+    expect(sends.mfc[0][0]).toBeGreaterThanOrEqual(6000); // N1: the first MFC send waits one floor after the start
     sends.other.forEach(([at], n) => expect(at).toBeGreaterThanOrEqual(was[n][0]));
     process.stdout.write(`[U2-13] ${name}: other store byte-identical ${JSON.stringify(sends.other) === JSON.stringify(was)}\n`);
   });

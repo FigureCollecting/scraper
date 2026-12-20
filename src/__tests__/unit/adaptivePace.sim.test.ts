@@ -81,7 +81,7 @@ function simulate(kind: Kind, seed: number, hours: number, floorMs: number): Run
   const late = seed === 5 ? deriveStream(seed, MFC, 'late') : undefined;
   const clock = new HostClock(parseHostClockScope(MFC), MFC, { jitterMs: () => JITTER, jitterRng: () => deriveStream(seed, MFC, 'jitter') });
   const cooldown = new ChallengeCooldown({ now, windowMs: 30 * MIN });
-  const store = { durable: true, saved: [] as Array<{ host: string; arm: number; at: number }>, saveLatch(host: string, arm: number, at: number) { this.saved.push({ host, arm, at }); }, latches: () => [] };
+  const store = { durable: true, saved: [] as Array<{ host: string; at: number }>, saveLatch(host: string, at: number) { this.saved.push({ host, at }); }, latches: () => [] };
   let pace: AdaptivePace | undefined;
   clock.setFloorSource(host => (host === MFC ? (pace?.floorMs(MFC, undefined, FIXED_MS) ?? FIXED_MS) : undefined));
   process.env.CATALOG_STORE_TIMEOUT_MS = '60000'; // deployed: list pages wait for the clock, a requirement of the pace

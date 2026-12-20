@@ -22,9 +22,10 @@
  *   - THE CAP. At most 900 sends in any sliding 60 minutes, every caller counted (HostClock).
  *   - IDLE. With no send to the host for 15 minutes the gap is back to at least 6000.
  *   - THE LATCH. A bot check from ANY caller (ChallengeCooldown.open; a stop from 5xx answers is not one)
- *     sets every send to the host to 7000 ms, saved with the arm number in force. It holds while the
- *     variable's arm equals the saved one: re-arming is changing @1 to @2 by hand.
- *   - A restart starts at 6000 ms; only the latch is saved. A figure that failed is not sent again for
+ *     sets every send to the host to 7000 ms and saves the host and time. Any saved latch holds whatever
+ *     the variable says (another arm, unset, invalid); the only release is the operator token
+ *     SCRAPE_PACE_LATCH_RELEASE=<host>@<latched_at>, equal to the saved row exactly.
+ *   - A restart starts at 6000 ms and the first figure waits 6000 ms; only the latch is saved. A figure that failed is not sent again for
  *     10 minutes (the queue; in memory only).
  */
 import type { ChallengeCooldown, WindowKind } from './challengeCooldown.js';
@@ -79,7 +80,8 @@ export interface PaceView {
   floorMs: number;
   ceilingMs: number;
   latched: boolean;
-  arm: number;
+  /** The saved latch's time (ms) while latched, else null; -1 when the saved time is unreadable. */
+  latchedAt: number | null;
   /** Pauses and stops of the host that began in the trailing 60 minutes. */
   pauses60m: number;
   /** Sends to the host in the trailing 60 minutes, every caller (the cap is 900). */
@@ -90,17 +92,26 @@ export interface PaceView {
 
 export type PaceOutcome = 'success' | 'failure' | 'neutral';
 
-/** A saved latch: the host, the arm in force when it was set (-1 = unreadable), and when. */
+/**
+ * A saved latch: the host, when (ms; -1 = unreadable or out of range) and the stored time as text, exactly as
+ * the operator must name it to release it (SCRAPE_PACE_LATCH_RELEASE=<host>@<raw>). It carries no arm.
+ */
 export interface SavedLatch {
   host: string;
-  arm: number;
   at: number;
+  raw: string;
 }
+
+/** The release token's variable: `<host>@<latched_at>`, equal to a saved latch exactly; anything else releases nothing. */
+export const LATCH_RELEASE_ENV = 'SCRAPE_PACE_LATCH_RELEASE';
 
 /** What the pace needs of the queue store. */
 export interface PaceLatchStore {
   readonly durable: boolean;
-  saveLatch?(host: string, arm: number, at: number): void;
+  /** Save (or move to `at`) the host's latch. */
+  saveLatch?(host: string, at: number): void;
+  /** Remove the host's latch whose stored time reads exactly `raw`: true if one was removed. */
+  releaseLatch?(host: string, raw: string): boolean;
   latches?(): SavedLatch[];
 }
 
@@ -172,6 +183,8 @@ export function paceOutcomeOf(answer: PaceAnswer): PaceOutcome {
 interface HostState {
   setting: PaceSetting;
   latched: boolean;
+  /** The latch's saved time (wall ms), -1 when unreadable. */
+  latchedAt: number;
   /** The last 20 figure answers: which figure, and whether it failed. */
   recent: Array<{ figure: string; failed: boolean }>;
   /** The ladder's last rung (0 = none yet) and when that pause ends. */
@@ -204,12 +217,16 @@ export class AdaptivePace {
   private readonly queueRefusals = new Set<string>();
   private readonly limiter: HostRateLimiter;
   private readonly now: () => number;
+  private readonly firstFigureAt: number;
 
   constructor(settings: readonly PaceSetting[] = [], private readonly deps: AdaptivePaceDeps = {}) {
     this.now = deps.now ?? (() => performance.now());
     const holdUntil = this.now() + (deps.bootHoldMs ?? 0);
+    // N1 (part of the boot hold): the first figure send waits one floor after the start, as if a send had just left
+    // (the previous process's last send is not saved). Figures only: images and list pages keep develop's timing.
+    this.firstFigureAt = (deps.bootHoldMs ?? 0) > 0 ? this.now() + PACE.startMs : -Infinity;
     for (const setting of settings) {
-      this.hosts.set(setting.host, { setting, latched: false, recent: [], rung: 0, rungEndsAt: -Infinity, windows: [], holdUntil, lastSend: undefined });
+      this.hosts.set(setting.host, { setting, latched: false, latchedAt: -1, recent: [], rung: 0, rungEndsAt: -Infinity, windows: [], holdUntil, lastSend: undefined });
     }
     // Only ever asked about a covered host (every caller below goes through `state` first).
     this.limiter = new HostRateLimiter(host => {
@@ -260,6 +277,11 @@ export class AdaptivePace {
   noteSend(host: string): void {
     const state = this.state(host);
     if (state !== undefined) state.lastSend = this.now();
+  }
+
+  /** N1: how long a paced figure still waits after the start before the first may go (0 = it may). */
+  bootWaitMs(url: string): number {
+    return this.isPacedFigure(url) ? Math.max(0, this.firstFigureAt - this.now()) : 0;
   }
 
   private held(state: HostState): boolean {
@@ -336,7 +358,7 @@ export class AdaptivePace {
     state.windows = [...state.windows.filter(at => now - at < PACE.capWindowMs), now];
     this.limiter.recordRateLimited(key, now);
     this.limiter.holdAtLeast(key, PACE.afterPauseMs, now);
-    if (kind === 'bot-check' && !state.latched) this.latch(state, now);
+    if (kind === 'bot-check') this.latch(state);
   }
 
   /**
@@ -349,27 +371,34 @@ export class AdaptivePace {
     else this.queueRefusals.delete(key);
   }
 
-  private latch(state: HostState, now: number): void {
+  /**
+   * A bot check: latch the host and save the latch at this wall time, every time (a newer bot check moves the
+   * saved time, so a token naming an older latch no longer releases it).
+   */
+  private latch(state: HostState): void {
+    const at = Date.now();
+    const first = !state.latched;
     state.latched = true;
+    state.latchedAt = at;
     try {
-      this.deps.store?.saveLatch?.(state.setting.host, state.setting.arm, now);
+      this.deps.store?.saveLatch?.(state.setting.host, at);
     } catch {
       // Held in memory still; the next start reads whatever the store kept.
     }
+    if (!first) return;
     // eslint-disable-next-line no-console
     console.warn(
-      `[PACE] ${state.setting.host} latched at ${PACE.latchedGapMs} ms after a bot check (arm ${state.setting.arm}); ` +
-        `it holds until ${ADAPTIVE_PACE_ENV} names arm ${state.setting.arm + 1}`,
+      `[PACE] ${state.setting.host} latched at ${PACE.latchedGapMs} ms after a bot check; it holds until an operator sets ` +
+        `${LATCH_RELEASE_ENV}=${state.setting.host}@${at}`,
     );
   }
 
-  /** Take over a saved latch (startup): it holds only while the arm matches; an unreadable arm holds too. */
+  /** Take over a saved latch (startup): ANY saved latch of a covered host latches it, whatever the variable says. */
   restoreLatch(saved: SavedLatch): boolean {
     const state = this.state(saved.host);
-    // Fail closed: an unreadable arm or time latches whatever the variable says.
-    const readable = saved.arm >= 0 && saved.at >= 0;
-    if (state === undefined || (readable && saved.arm !== state.setting.arm)) return false;
+    if (state === undefined) return false;
     state.latched = true;
+    state.latchedAt = saved.at;
     return true;
   }
 
@@ -383,7 +412,7 @@ export class AdaptivePace {
       floorMs: state.setting.floorMs,
       ceilingMs: state.setting.ceilingMs,
       latched: state.latched,
-      arm: state.setting.arm,
+      latchedAt: state.latched ? state.latchedAt : null,
       pauses60m: state.windows.filter(at => now - at < PACE.capWindowMs).length,
       capUsed60m: capUsed,
       heldMs: Math.max(0, Math.round(state.holdUntil - now)),
@@ -407,6 +436,8 @@ export interface StartAdaptivePaceOptions {
   now?: () => number;
   /** The hold after the start (default PACE.holdMs: the start counts as a refusal). */
   bootHoldMs?: number;
+  /** SCRAPE_PACE_LATCH_RELEASE's value: `<host>@<latched_at>` naming a saved latch exactly releases it; nothing else does. */
+  releaseToken?: string;
 }
 
 type Started = { pace: AdaptivePace; lines: string[]; warnings: string[] };
@@ -427,9 +458,10 @@ export function startAdaptivePace(o: StartAdaptivePaceOptions): Started {
     } catch {
       latches = undefined;
     }
-    const latched = read.settings.filter(s => latches === undefined || latches.some(l => normalizeClockHost(l.host) === s.host));
-    const pace = latched.length === 0 ? PACE_OFF : new AdaptivePace(latched, { now: o.now });
-    for (const s of latched) pace.restoreLatch({ host: s.host, arm: -1, at: -1 });
+    const named = read.settings.map(s => s.host);
+    const hosts = latches === undefined ? named : [...new Set(latches.map(l => normalizeClockHost(l.host)))];
+    const pace = hosts.length === 0 ? PACE_OFF : new AdaptivePace(hosts.map(latchOnly), { now: o.now });
+    for (const host of hosts) pace.restoreLatch({ host, at: -1, raw: '' });
     const detail = error instanceof Error ? error.message : String(error);
     return {
       pace,
@@ -437,10 +469,22 @@ export function startAdaptivePace(o: StartAdaptivePaceOptions): Started {
       warnings: [
         ...read.warnings,
         `[PACE] WARN ${ADAPTIVE_PACE_ENV} failed to start (${detail.slice(0, 200)}); ` +
-          (latched.length === 0 ? 'no latch saved: the fixed gap' : `latched at ${PACE.latchedGapMs} ms: ${latched.map(s => s.host).join(', ')}`),
+          (hosts.length === 0 ? 'no latch saved: the fixed gap' : `latched at ${PACE.latchedGapMs} ms: ${hosts.join(', ')}`),
       ],
     };
   }
+}
+
+/** A host with a saved latch that the variable does not pace (off, unset, invalid, or failing a requirement): 7000 ms. */
+function latchOnly(host: string): PaceSetting {
+  return { host, floorMs: PACE.latchedGapMs, ceilingMs: PACE.latchedGapMs, arm: 0 };
+}
+
+/** Read `<host>@<latched_at>`; undefined when it is not that shape. */
+function parseReleaseToken(token: string | undefined): { host: string; raw: string } | undefined {
+  const at = (token ?? '').lastIndexOf('@');
+  if (at <= 0) return undefined;
+  return { host: normalizeClockHost(token!.slice(0, at)), raw: token!.slice(at + 1) };
 }
 
 /** A saved latch's time for a log line, or a word when it cannot be one. */
@@ -467,38 +511,60 @@ function startPace(o: StartAdaptivePaceOptions, read: ReturnType<typeof parseAda
       off(host, `list pages or lookups to it would be sent at once at ${PACE.latchedGapMs} ms, they would not wait for the clock (CATALOG_STORE_TIMEOUT_MS, LOOKUP_STORE_TIMEOUT_MS)`);
     } else kept.push(setting);
   }
-  if (kept.length === 0) {
-    // S2: a bot check is saved as a latch even with the pace off, so switching it on later honours it. A store
-    // write only: nothing paces differently. The arm is the variable's, or 1 (the first arm) when it names none.
-    const armOf = (host: string) => read.settings.find(s => s.host === normalizeClockHost(host))?.arm ?? 1;
-    o.cooldown.setWindowListener((host, kind) => {
-      if (kind !== 'bot-check' || !(o.pauseCovers(host) || read.settings.some(s => s.host === normalizeClockHost(host)))) return;
-      try {
-        o.store.saveLatch?.(normalizeClockHost(host), armOf(host), Date.now());
-      } catch {
-        // Bookkeeping only.
-      }
-    });
-    return { pace: PACE_OFF, lines: [`[PACE] ${ADAPTIVE_PACE_ENV} off: every host keeps its fixed gap`], warnings };
-  }
-  const pace = new AdaptivePace(kept, { now: o.now, cooldown: o.cooldown, store: o.store, bootHoldMs: o.bootHoldMs ?? PACE.holdMs });
-  const lines = kept.map(
-    s =>
-      `[PACE] ${s.host}: figure pages paced from ${Math.max(PACE.startMs, s.floorMs)} ms, between ${s.floorMs} and ${s.ceilingMs} ms, ` +
-      `at most ${PACE.sendCap} sends an hour (arm ${s.arm}); the first ${PACE.holdMs / 60_000} min and the hour after any refusal at ${PACE.startMs} ms or more`,
-  );
+  const lines: string[] = [];
+  // THE LATCH (R2, L1): it carries no arm. Any saved latch holds its host at 7000 ms whatever the variable says;
+  // only the exact release token removes it. A store that cannot be read latches every named host (fail closed).
   let saved: SavedLatch[] | undefined;
   try {
     saved = o.store.latches?.() ?? [];
   } catch {
-    saved = undefined; // fail closed below
+    saved = undefined;
   }
-  for (const latch of saved ?? kept.map(s => ({ host: s.host, arm: -1, at: -1 }))) {
-    if (!pace.restoreLatch(latch)) continue;
-    const arm = latch.arm >= 0 ? latch.arm : 'unreadable';
-    warnings.push(`[PACE] ${normalizeClockHost(latch.host)} latched at ${PACE.latchedGapMs} ms since ${latchTime(latch.at)} (arm ${arm}); re-arm by changing the arm number`);
+  if (saved !== undefined && o.releaseToken !== undefined && o.releaseToken !== '') {
+    const token = parseReleaseToken(o.releaseToken);
+    const match = token && saved.find(l => normalizeClockHost(l.host) === token.host && l.raw === token.raw);
+    if (match && o.store.releaseLatch?.(match.host, match.raw)) {
+      saved = saved.filter(l => l !== match);
+      lines.push(`[PACE] latch on ${normalizeClockHost(match.host)} released (latched at ${match.raw}) by ${LATCH_RELEASE_ENV}`);
+    } else {
+      warnings.push(`[PACE] WARN ${LATCH_RELEASE_ENV} matches no saved latch; nothing released`);
+    }
+  }
+  const latchedHosts = saved === undefined ? read.settings.map(s => s.host) : [...new Set(saved.map(l => normalizeClockHost(l.host)))];
+  const settings = [...kept, ...latchedHosts.filter(h => !kept.some(s => s.host === h)).map(latchOnly)];
+  // Every bot check of a pause host or a named host is saved, pace on or off: a store write only for an uncovered host.
+  const record = (host: string) => {
+    try {
+      o.store.saveLatch?.(normalizeClockHost(host), Date.now());
+    } catch {
+      // Bookkeeping only.
+    }
+  };
+  const recordable = (host: string) => o.pauseCovers(host) || read.settings.some(s => s.host === normalizeClockHost(host));
+  if (settings.length === 0) {
+    o.cooldown.setWindowListener((host, kind) => {
+      if (kind === 'bot-check' && recordable(host)) record(host);
+    });
+    return { pace: PACE_OFF, lines: [`[PACE] ${ADAPTIVE_PACE_ENV} off: every host keeps its fixed gap`, ...lines], warnings };
+  }
+  const pace = new AdaptivePace(settings, { now: o.now, cooldown: o.cooldown, store: o.store, bootHoldMs: o.bootHoldMs ?? PACE.holdMs });
+  for (const s of kept) {
+    lines.push(
+      `[PACE] ${s.host}: figure pages paced from ${Math.max(PACE.startMs, s.floorMs)} ms, between ${s.floorMs} and ${s.ceilingMs} ms, ` +
+        `at most ${PACE.sendCap} sends an hour; the first ${PACE.holdMs / 60_000} min and the hour after any refusal at ${PACE.startMs} ms or more`,
+    );
+  }
+  for (const latch of saved ?? latchedHosts.map(host => ({ host, at: -1, raw: '' }))) {
+    pace.restoreLatch(latch);
+    warnings.push(
+      `[PACE] ${normalizeClockHost(latch.host)} latched at ${PACE.latchedGapMs} ms since ${latchTime(latch.at)}; ` +
+        `release only with ${LATCH_RELEASE_ENV}=${normalizeClockHost(latch.host)}@${latch.raw || '<the saved latched_at>'}`,
+    );
   }
   o.clock.setPace(pace);
-  o.cooldown.setWindowListener((host, kind) => pace.noteWindow(host, kind));
+  o.cooldown.setWindowListener((host, kind) => {
+    if (pace.covers(host)) pace.noteWindow(host, kind);
+    else if (kind === 'bot-check' && recordable(host)) record(host);
+  });
   return { pace, lines, warnings };
 }

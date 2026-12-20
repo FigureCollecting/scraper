@@ -2760,7 +2760,7 @@ export class ScrapeQueue {
     const pause = hostPause();
     const challengeCooldown = this.getChallengeCooldownStore();
 
-    for (const queue of queues) {
+    scan: for (const queue of queues) {
       for (let i = 0; i < queue.length; i++) {
         const item = queue[i];
 
@@ -2794,6 +2794,14 @@ export class ScrapeQueue {
             hostPacedCount++;
             minHostWaitMs = Math.min(minHostWaitMs, challengeCooldown.remaining(host) || HELD_RECHECK_MS, HELD_RECHECK_MS);
             continue;
+          }
+          // N1: after a start the first paced figure waits one floor, as if a send had just left. The queue
+          // holds from this figure on (the items behind it go later, never earlier than they would have).
+          const bootWait = this.pace().bootWaitMs(item.url);
+          if (bootWait > 0) {
+            hostPacedCount++;
+            minHostWaitMs = Math.min(minHostWaitMs, bootWait);
+            break scan;
           }
           // U2: a paced figure that failed waits out its 10 minutes, alone: the scan goes on to the next one.
           const retryWait = this.paceRetryWait(item, now);
