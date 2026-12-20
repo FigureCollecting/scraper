@@ -53,8 +53,9 @@
  * END-OF-CATALOG IS CONFIRMED, NEVER INFERRED FROM ONE PAGE. /catalog fails a page the
  * store refused (a 4xx or 5xx, a browser check, a body that is not the JSON asked for) and
  * an empty page 1 of a store this ledger knows items of, so neither reads as "nothing new"
- * or as an end. Past page 1 two refusals are an end, answered as an empty page: a 404, and
- * the 400 of a store's page cap (a recent read takes that 400 as a refusal). An empty page can
+ * or as an end: a refused backfill page is asked again after a day, then weekly. One refusal
+ * is an end, answered as an empty page: the 400 of a store's page cap (a recent read takes
+ * that 400 as a refusal). An empty page can
  * still be a passing fault of the store, so an empty / hasMore:false page
  * only records an EXHAUSTION CANDIDATE at that cursor and stops the run without
  * advancing. Only when the NEXT run sees the same cursor empty again is the store

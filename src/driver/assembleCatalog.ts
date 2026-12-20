@@ -99,6 +99,18 @@ function isNotTheJsonAskedFor(url: string, body: string): boolean {
   }
 }
 
+/** A storefront `products.json` list serves no item past this one: page x limit above it answers 400. */
+const STOREFRONT_LIST_CAP = 25_000;
+
+/**
+ * Whether `page` of a storefront `products.json` list is past the platform's cap; `undefined` for any other list.
+ * Without a readable `limit` the cap cannot be placed, so the page is not past it.
+ */
+function pastStorefrontCap(url: string, page: number): boolean | undefined {
+  const { pathname, searchParams } = new URL(url);
+  return pathname.endsWith('/products.json') ? page * Number(searchParams.get('limit')) > STOREFRONT_LIST_CAP : undefined;
+}
+
 /**
  * The failure class of a refused list page. A 404 or 410 is NOT `gone_*`: that class closes its row as "the
  * store removed it", and a list page is not an item.
@@ -643,17 +655,15 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         }
         const firstPage = pageNo === (byListing.pageStart ?? 1);
         if (upstream !== undefined && upstream >= 400) {
-          // Two answers past the first page END the list instead (the crawler confirms an end on a second run):
-          // a 404, and THE PAGE CAP, a 400 whose body the store's own parser accepts as its end.
-          const end = { status: 'ok' as const, siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0 };
-          if (upstream === 404 && !firstPage) {
-            // eslint-disable-next-line no-console
-            console.log(`[catalog] ${sanitizeForLog(host)} page ${pageNo} answered 404: past the last page, the list ends here`);
-            return end;
-          }
+          // THE PAGE CAP is the one refusal that ENDS a list (the crawler confirms an end on a second run): a 400
+          // past the cap the platform or the profile names. A list that names none leaves it to its own parser,
+          // which throws on a 400 that is not its cap. A 404 is a refusal like any other.
           if (upstream === 400 && !firstPage) {
-            const isPageCap = await Promise.resolve().then(() => ruleset.extractListing!(body, url)).then(() => true, () => false);
-            if (isPageCap) return { ...end, pageCap: true };
+            const atCap =
+              pastStorefrontCap(url, pageNo) ??
+              ((lastPage === undefined || pageNo > lastPage) &&
+                (await Promise.resolve().then(() => ruleset.extractListing!(body, url)).then(() => true, () => false)));
+            if (atCap) return { status: 'ok', siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0, pageCap: true };
           }
           return refused(`store answered ${upstream}`, listingReasonClass(upstream));
         }
