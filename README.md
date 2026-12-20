@@ -1610,7 +1610,8 @@ See `.env.example` for complete configuration template.
   - Each page `GET /catalog` reads is stored under `raw-json/` and reported with `ReportCapture`, naming no item; the store gets no extra request, and the answer never waits for it
   - The same bytes read again are a second report and no second object. An empty page after the first is reported as `listing=end` in its content type
   - Needs `PERSIST_RAW_HTML=true` and a configured raw store; without `REPORT_CAPTURES` the pages are stored and not reported
-  - At most 4 pages in flight, each at most 8 MiB. A page past either limit, or one the raw store did not take, is dropped and counted in one `[LIST-KEEP] WARN` line a minute
+  - At most 4 pages in flight, each at most 8 MiB. A page past either limit, one redirected to another store, list or page, or one the raw store did not take, is dropped and counted in one `[LIST-KEEP] WARN` line a minute
+  - A page the spine did not take stays stored and is logged as `stored but NOT reported`
 
 - `IMAGE_HOST_POLICY_JSON`: Inline `{ host: rule }` table saying how each IMAGE host is fetched — see **Image bytes lanes** below
   - Unset/blank (default): the built-in table, which is the permaban alone

@@ -11,14 +11,17 @@
  *   has answered the report. A page past either bound is dropped and counted, never queued.
  * - ONLY A LIST: the caller offers only a 2xx it saw and judged clean; here the address must end in
  *   `/products.json` and the body must hold a `products` list. An empty first page is not a list. An empty later
- *   page is the list's END, and is marked so (`listing=end` in the content type, `listing-end` on the object).
+ *   page is the list's END, and is marked so (`listing=end` in the content type, `listing-end` on the object), but
+ *   only when the body says nothing else: `{"errors":"Throttled","products":[]}` is a refusal.
+ * - THE PAGE ASKED FOR: one redirected to another store, list or page is dropped, for it would be filed as ours.
  * - REPORTED ONLY ONCE AT REST, so no row names an object that is not there. Every read is its own report, also
  *   when the bytes are the same: "nothing changed by 2 PM" is a fact, and the object's own metadata is its first
- *   writer's.
+ *   writer's. A page the spine did not take is logged as not reported, never as kept.
  */
 import { resolveServiceIdentity } from '@figurecollecting/fc-shared/server/log';
 import { buildRawCapture, type CaptureSink } from './captureSink.js';
-import { createCaptureReporterFromEnv, type ReportStoredCapture } from './captureReporter.js';
+import { createCaptureReporterFromEnv, type StoredCaptureReport } from './captureReporter.js';
+import { normalizeHost } from './challengeCooldown.js';
 import { getRawCaptureSink } from './s3ObjectStore.js';
 import { sanitizeForLog } from '../utils/security.js';
 
@@ -54,20 +57,33 @@ export interface ServedListing {
 
 export interface ListKeepDeps {
   sink: CaptureSink;
-  /** Absent = pages are stored and not reported (REPORT_CAPTURES off). */
-  report?: ReportStoredCapture;
+  /** Answers whether the spine took it. Absent = pages are stored and not reported (REPORT_CAPTURES off). */
+  report?: (report: StoredCaptureReport) => Promise<boolean>;
   /** In the identity of the spine's row, which must name one. */
   engineVersion: string;
   now?: () => number;
 }
 
-type DropReason = 'busy' | 'tooLarge' | 'notStored';
+type DropReason = 'busy' | 'tooLarge' | 'redirected' | 'notStored';
 
-/** How many products a Shopify list body holds; undefined when it is not one. */
+/** How many products a Shopify list body holds; undefined when it is not one, or is empty and says more than that. */
 function productCount(url: string, body: string): number | undefined {
   if (!new URL(url).pathname.endsWith('/products.json')) return undefined;
   const parsed = JSON.parse(body) as { products?: unknown } | null;
-  return Array.isArray(parsed?.products) ? parsed.products.length : undefined;
+  if (!parsed || !Array.isArray(parsed.products)) return undefined;
+  return parsed.products.length === 0 && Object.keys(parsed).length > 1 ? undefined : parsed.products.length;
+}
+
+/** Whether the body came from the page asked for: same host (`www.` aside), same path, every parameter we sent. */
+function isPageAskedFor(url: string, finalUrl: string): boolean {
+  if (!URL.canParse(finalUrl)) return false;
+  const asked = new URL(url);
+  const got = new URL(finalUrl);
+  return (
+    normalizeHost(got.hostname) === normalizeHost(asked.hostname) &&
+    got.pathname === asked.pathname &&
+    [...asked.searchParams].every(([name, value]) => got.searchParams.get(name) === value)
+  );
 }
 
 export class ListKeep {
@@ -75,7 +91,7 @@ export class ListKeep {
   private readonly warningLines: string[] = [];
   private readonly now: () => number;
   private inFlight = 0;
-  private readonly dropped: Record<DropReason, number> = { busy: 0, tooLarge: 0, notStored: 0 };
+  private readonly dropped: Record<DropReason, number> = { busy: 0, tooLarge: 0, redirected: 0, notStored: 0 };
   private droppedTotal = 0;
   private lastDropLogAt: number | undefined;
 
@@ -114,8 +130,10 @@ export class ListKeep {
 
   private async keep(served: ServedListing, readAt: string): Promise<void> {
     const { siteId, page, url, finalUrl, rulesetVersion } = served;
+    // Measured without a copy: nothing bounds the body before this.
+    if (Buffer.byteLength(served.body) > MAX_LIST_PAGE_BYTES) return this.drop('tooLarge');
+    if (finalUrl !== undefined && !isPageAskedFor(url, finalUrl)) return this.drop('redirected');
     const bytes = Buffer.from(served.body, 'utf8');
-    if (bytes.length > MAX_LIST_PAGE_BYTES) return this.drop('tooLarge');
     const items = productCount(url, served.body);
     if (items === undefined || (items === 0 && served.firstPage)) return;
     const end = items === 0;
@@ -124,21 +142,29 @@ export class ListKeep {
     const capture = buildRawCapture({ url, finalUrl, lane: 'api', bytes, statusCode: served.status, contentType, fetchedAt: readAt });
     const stored = await this.deps.sink.persist?.({ ...capture, listing: { store: siteId, page, items, end } });
     if (!stored) return this.drop('notStored');
-    // eslint-disable-next-line no-console
-    console.log(
-      `[LIST-KEEP] kept ${siteId} page ${page}: items=${items} bytes=${bytes.length} key=${stored.storageKey} ` +
-        `object=${stored.alreadyStored ? 'same' : 'new'} end=${end}`,
-    );
+    const line =
+      `${siteId} page ${page}: items=${items} bytes=${bytes.length} key=${stored.storageKey} ` +
+      `object=${stored.alreadyStored ? 'same' : 'new'} end=${end}`;
+    if (!this.deps.report) {
+      // eslint-disable-next-line no-console
+      console.log(`[LIST-KEEP] stored, reporting is off: ${line}`);
+      return;
+    }
+    let reported = false;
     try {
-      await this.deps.report?.({
+      reported = await this.deps.report({
         site: siteId, url, lane: 'api', sha256: capture.sha256, bytesLen: bytes.length, storageKey: stored.storageKey, fetchedAt: readAt,
         alreadyStored: stored.alreadyStored, httpStatus: served.status, contentType, engineVersion: this.deps.engineVersion,
         ...(capture.finalUrl !== undefined ? { finalUrl: capture.finalUrl } : {}),
         ...(rulesetVersion !== undefined ? { rulesetVersion } : {}),
       });
     } catch {
-      // The reporter counts and logs its own failures; the page itself is kept.
+      // Said below. The reporter counts and logs why.
     }
+    // eslint-disable-next-line no-console
+    if (reported) console.log(`[LIST-KEEP] kept ${line}`);
+    // eslint-disable-next-line no-console
+    else console.warn(`[LIST-KEEP] WARN stored but NOT reported ${line}`);
   }
 
   /** Count one page not kept, and say so at most once a minute. */
@@ -148,12 +174,12 @@ export class ListKeep {
     const now = this.now();
     if (this.lastDropLogAt !== undefined && now - this.lastDropLogAt < DROP_LOG_INTERVAL_MS) return;
     this.lastDropLogAt = now;
-    const { busy, tooLarge, notStored } = this.dropped;
-    this.dropped.busy = this.dropped.tooLarge = this.dropped.notStored = 0;
+    const { busy, tooLarge, redirected, notStored } = this.dropped;
+    this.dropped.busy = this.dropped.tooLarge = this.dropped.redirected = this.dropped.notStored = 0;
     // eslint-disable-next-line no-console
     console.warn(
-      `[LIST-KEEP] WARN ${busy + tooLarge + notStored} list page(s) not kept since the last line ` +
-        `(busy ${busy}, too large ${tooLarge}, not stored ${notStored}), ${this.droppedTotal} in total; ` +
+      `[LIST-KEEP] WARN ${busy + tooLarge + redirected + notStored} list page(s) not kept since the last line ` +
+        `(busy ${busy}, too large ${tooLarge}, redirected ${redirected}, not stored ${notStored}), ${this.droppedTotal} in total; ` +
         `${this.inFlight} of ${MAX_LISTS_IN_FLIGHT} in flight`,
     );
   }
@@ -185,7 +211,7 @@ export function getListKeep(env: NodeJS.ProcessEnv = process.env): ListKeep | un
       shared = new ListKeep(raw, {
         sink: getRawCaptureSink(),
         engineVersion: resolveServiceIdentity(env).version,
-        ...(reporter ? { report: r => reporter.report(r) } : {}),
+        ...(reporter ? { report: r => reporter.tryReport(r) } : {}),
       });
     }
   }
