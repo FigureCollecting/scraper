@@ -293,6 +293,20 @@ describe('a redirected list', () => {
   });
 });
 
+describe('a redirect between a store and its www. name is the same store', () => {
+  it.each([
+    ['to www.', HOST, `www.${HOST}`],
+    ['from www.', `www.${HOST}`, HOST],
+  ])('%s', async (_name, asked, answered) => {
+    const at = (host: string) => `https://${host}/products.json?limit=250&page=2`;
+    const e = engine(() => ({ status: 200, body: PAGE, finalUrl: at(answered) }), { keep: 'shop', caps: shop('shop', `https://${asked}/products.json?limit=250&page={page}`) });
+    await e.get(2);
+    await until(() => e.kept().length > 0 || logs.some(l => l.includes('not kept')));
+    expect(e.sent.map(c => [c.source.url, c.finalUrl])).toEqual([[at(asked), at(answered)]]);
+    expect(e.bucket.puts).toHaveLength(1);
+  });
+});
+
 describe('a page the spine did not take', () => {
   it('is never logged as kept: the line says it was not reported', async () => {
     const e = engine(() => ({ status: 200, body: PAGE }), { keep: 'shop', refuse: true });
