@@ -31,17 +31,17 @@ const knownWorld = (pages: number, opts: Parameters<typeof makeWorld>[1] = {}, t
 };
 
 describe('1. the requests of 48 simulated hours', () => {
-  it('Sentai at 0:1 makes 24 list reads a day, pages 1, 2, 3 (the empty page that confirms the short one), and no record read of a known product', async () => {
+  it('Sentai at 0:1 makes 24 list reads a day, pages 1, 2, 3 (the empty page confirms the short one), then 1, 2, and no record read of a known product', async () => {
     const spec = { pageSize: 250, items: idRun('p', 100_000, 445) };
     const w = makeWorld({ sentai: spec }, { ledgers: { sentai: ledgerOf('sentai', spec.items) } });
     for (let h = 0; h < 48; h++) {
       w.at(h);
       await w.pass();
     }
-    expect(w.engine.pages('sentai')).toEqual(Array.from({ length: 48 }, (_, i) => (i % 3) + 1));
+    expect(w.engine.pages('sentai')).toEqual([1, 2, 3, ...Array.from({ length: 45 }, (_, i) => (i % 2) + 1)]);
     expect(w.engine.posted('sentai')).toEqual([]);
-    // The empty page has nothing to post, so it asks nothing.
-    expect(w.healthReads()).toBe(32);
+    // The one empty page has nothing to post, so it asks nothing.
+    expect(w.healthReads()).toBe(47);
   });
 
   it('Solaris at 1:2 makes 72 a day: page 1 plus the next two sweep pages, ascending', async () => {
@@ -624,10 +624,11 @@ describe('7. a denied store', () => {
     const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
     let bad = true;
     const spec = catalog(1);
-    const w = makeWorld({ sentai: spec }, { health: () => (bad ? health() : { challengeHistory: [] }) });
+    // A fixed page 1, so the second pass reads the page the held products are on.
+    const w = makeWorld({ sentai: spec }, { cfg: { listTurn: { sentai: { fixed: 1, sweep: 1 } } }, health: () => (bad ? health() : { challengeHistory: [] }) });
     const p = await w.pass();
     expect(p.posts()).toEqual([]);
-    expect(p.store().listTurn).toMatchObject({ pages: [1], held: 9, holdState: 'unknown', holdSince: iso(T0) });
+    expect(p.store().listTurn).toMatchObject({ pages: [1, 2], held: 9, holdState: 'unknown', holdSince: iso(T0) });
     expect(warn.mock.calls.filter(([m]) => String(m).includes('held'))).toHaveLength(1);
     bad = false;
     w.at(1);

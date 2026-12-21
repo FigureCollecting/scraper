@@ -149,6 +149,72 @@ describe('S2. a short or empty page needs a second one after it', () => {
     expect(w.turn()?.last).toMatchObject({ pages: 3, end: 'end' });
   });
 
+  it('F4: Sentai over 48 h: the first sweep reads 1, 2, 3; once page 2 is a confirmed end, later sweeps read 1, 2', async () => {
+    const spec = { pageSize: 250, items: idRun('p', 100_000, 445) };
+    const w = makeWorld({ sentai: spec }, { ledgers: { sentai: ledgerOf('sentai', spec.items) } });
+    const perDay = [0, 0];
+    for (let h = 0; h < 48; h++) {
+      w.at(h);
+      perDay[Math.floor(h / 24)] += (await w.pass()).pages().length;
+    }
+    expect(w.engine.pages('sentai')).toEqual([1, 2, 3, ...Array.from({ length: 45 }, (_, i) => (i % 2) + 1)]);
+    expect(perDay).toEqual([24, 24]);
+    expect(w.turn()?.last).toMatchObject({ pages: 2, end: 'end' });
+  });
+
+  it('F4: a store that grows a page sweeps on, and its new short page needs a second sighting', async () => {
+    const spec = { pageSize: 250, items: idRun('p', 100_000, 445) };
+    const w = makeWorld({ sentai: spec }, { ledgers: { sentai: ledgerOf('sentai', spec.items) } });
+    for (let h = 0; h < 3; h++) {
+      w.at(h);
+      await w.pass();
+    }
+    // 505 products: pages 1 and 2 full, page 3 holds 5.
+    const grown = idRun('g', 999, 60);
+    w.engine.prepend('sentai', grown);
+    for (const id of grown) w.ledgers.files.get('sentai')!.enqueued[id] = { at: iso(T0), collectUrl: itemUrl('sentai', id) };
+    const pages: number[] = [];
+    for (let h = 3; h < 8; h++) {
+      w.at(h);
+      pages.push(...(await w.pass()).pages());
+    }
+    expect(pages).toEqual([1, 2, 3, 4, 1]);
+    expect(w.turn()?.last).toMatchObject({ pages: 3, end: 'end' });
+  });
+
+  it('F4: a store whose page 2 is now empty still needs the second sighting', async () => {
+    const spec = { pageSize: 250, items: idRun('p', 100_000, 445) };
+    let shrunk = false;
+    const full = spec.items.slice(0, 250);
+    const w = makeWorld({ sentai: spec }, {
+      ledgers: { sentai: ledgerOf('sentai', spec.items) },
+      reply: (_s, p) => (!shrunk ? undefined : p === 1 ? page(full, true) : page([], false)),
+    });
+    for (let h = 0; h < 3; h++) {
+      w.at(h);
+      await w.pass();
+    }
+    shrunk = true;
+    const pages: number[] = [];
+    for (let h = 3; h < 7; h++) {
+      w.at(h);
+      pages.push(...(await w.pass()).pages());
+    }
+    expect(pages).toEqual([1, 2, 3, 1]);
+  });
+
+  it('F4: an earlier end at another page, or a ceiling or incomplete end, still needs the second sighting', async () => {
+    for (const last of [{ pages: 3, end: 'end' }, { pages: 2, end: 'ceiling' }, { pages: 2, end: 'incomplete' }]) {
+      const spec = { pageSize: 250, items: idRun('p', 100_000, 445) };
+      const w = makeWorld({ sentai: spec }, { ledgers: { sentai: { ...ledgerOf('sentai', spec.items), recent: { listTurn: { last: { startedAt: iso(T0 - DAY_MS), endedAt: iso(T0 - DAY_MS), ...last }, hour: { start: iso(T0 - DAY_MS), reads: 0, posts: 0 } } as never } } } });
+      for (let h = 0; h < 3; h++) {
+        w.at(h);
+        await w.pass();
+      }
+      expect(w.engine.pages('sentai')).toEqual([1, 2, 3]);
+    }
+  });
+
   it('an empty page 1 still starts no sweep', async () => {
     const w = makeWorld({ sentai: catalog(2) }, { reply: () => page([], false) });
     for (let h = 0; h < 2; h++) {
@@ -192,18 +258,29 @@ describe('S3. new products left unposted keep the sweep on their page', () => {
     expect(warn.mock.calls.filter(([m]) => String(m).includes('left behind'))).toEqual([[expect.any(String), { siteId: 'sentai', page: 3, passes: 24, left: 6 }]]);
   });
 
-  it('a failed health read keeps the sweep on the page; the next pass posts and moves on', async () => {
-    let bad = true;
+  it('F1: an unreadable health read holds the products and does not stall the sweep', async () => {
     const spec = catalog(9);
-    const w = makeWorld({ sentai: spec }, { ledgers: { sentai: ledgerOf('sentai', spec.items.slice(10)) }, health: () => (bad ? 'down' : { challengeHistory: [] }) });
-    expect((await w.pass()).posts()).toEqual([]);
-    expect(w.turn()?.sweep).toMatchObject({ next: 1, stay: 1 });
-    bad = false;
-    w.at(1);
+    const w = makeWorld({ sentai: spec }, { ledgers: { sentai: ledgerOf('sentai', spec.items.slice(10)) }, health: () => 'down' });
     const p = await w.pass();
-    expect(p.pages()).toEqual([1]);
-    expect(p.posts()).toHaveLength(10);
+    expect(p.posts()).toEqual([]);
+    expect(p.store().listTurn).toMatchObject({ held: 10, holdState: 'unknown' });
     expect(w.turn()?.sweep).toEqual({ next: 2, startedAt: iso(T0) });
+  });
+
+  it.each([
+    ['up', () => ({ challengeHistory: [] })],
+    ['down for good', () => 'down'],
+  ])('F1: with health %s, a first sweep over pages that each hold a new product takes the same passes', async (_label, health) => {
+    const spec = catalog(9);
+    const fresh = new Set(spec.items.filter((_, i) => i % 10 === 3));
+    const w = makeWorld({ sentai: spec }, { ledgers: { sentai: ledgerOf('sentai', spec.items.filter((i) => !fresh.has(i))) }, health });
+    let passes = 0;
+    while (!w.turn()?.last && passes < 60) {
+      w.at(passes++);
+      await w.pass();
+    }
+    // Pages 1-9, then the empty page 10 that confirms the short page 9.
+    expect(passes).toBe(10);
   });
 
   it('products the scraper refused (4xx) were tried: the sweep moves on, and the next sweep meets them again', async () => {
