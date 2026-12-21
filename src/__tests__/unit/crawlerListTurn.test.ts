@@ -31,16 +31,17 @@ const knownWorld = (pages: number, opts: Parameters<typeof makeWorld>[1] = {}, t
 };
 
 describe('1. the requests of 48 simulated hours', () => {
-  it('Sentai at 0:1 makes 24 list reads a day, pages 1, 2, 1, 2, and no record read of a known product', async () => {
+  it('Sentai at 0:1 makes 24 list reads a day, pages 1, 2, 3 (the empty page that confirms the short one), and no record read of a known product', async () => {
     const spec = { pageSize: 250, items: idRun('p', 100_000, 445) };
     const w = makeWorld({ sentai: spec }, { ledgers: { sentai: ledgerOf('sentai', spec.items) } });
     for (let h = 0; h < 48; h++) {
       w.at(h);
       await w.pass();
     }
-    expect(w.engine.pages('sentai')).toEqual(Array.from({ length: 48 }, (_, i) => (i % 2) + 1));
+    expect(w.engine.pages('sentai')).toEqual(Array.from({ length: 48 }, (_, i) => (i % 3) + 1));
     expect(w.engine.posted('sentai')).toEqual([]);
-    expect(w.healthReads()).toBe(48);
+    // The empty page has nothing to post, so it asks nothing.
+    expect(w.healthReads()).toBe(32);
   });
 
   it('Solaris at 1:2 makes 72 a day: page 1 plus the next two sweep pages, ascending', async () => {
@@ -54,10 +55,10 @@ describe('1. the requests of 48 simulated hours', () => {
       perDay[Math.floor(h / 24)] += p.pages('solaris').length;
     }
     expect(perDay).toEqual([72, 72]);
-    // Pass 49 reads the last page and ends the sweep; the next pass starts a new one at page 1.
+    // Pass 49 reads the short last page and the empty one after it, and ends the sweep; the next pass starts a new one.
     w.at(48);
     const end = await w.pass();
-    expect(end.pages('solaris')).toEqual([1, 98]);
+    expect(end.pages('solaris')).toEqual([1, 98, 99]);
     expect(end.store('solaris').listTurn).toMatchObject({ sweepEnded: { pages: 98, end: 'end' }, sweepPage: null });
     w.at(49);
     expect((await w.pass()).pages('solaris')).toEqual([1, 2, 3]);
@@ -182,13 +183,18 @@ describe('3. stops, restarts, clocks and a damaged cursor', () => {
     await w.pass();
     w.at(3);
     await w.pass();
-    expect(w.turn()).toMatchObject({ last: { startedAt: iso(T0), endedAt: iso(T0 + 3 * HOUR_MS), pages: 4, end: 'end' } });
+    // Page 4 is short; page 5 confirms it.
+    expect(w.turn()?.sweep).toMatchObject({ next: 5, end: 4 });
+    w.at(4);
+    await w.pass();
+    expect(w.turn()).toMatchObject({ last: { startedAt: iso(T0), endedAt: iso(T0 + 4 * HOUR_MS), pages: 4, end: 'end' } });
     expect(w.turn()).not.toHaveProperty('sweep');
   });
 
   it('killed at any request and run again in the same hour: never more list reads or record posts than the caps', async () => {
     const spec = catalog(9);
-    const fresh = idRun('n', 50, 8);
+    // As many new products as the cap, so the pass goes on to its sweep pages.
+    const fresh = idRun('n', 50, 5);
     let total = 0;
     for (let kill = 0; ; kill++) {
       const lines: string[] = [];
@@ -268,7 +274,9 @@ describe('3. stops, restarts, clocks and a damaged cursor', () => {
     ['no start time', { next: 3 }],
     ['an unreadable start time', { next: 3, startedAt: 'yesterday' }],
     ['a start two days ahead', { next: 3, startedAt: iso(T0 + 2 * DAY_MS) }],
-    ['a start 15 days old', { next: 3, startedAt: iso(T0 - 15 * DAY_MS) }],
+    ['a text fail count', { next: 3, startedAt: iso(T0), fails: 'x' }],
+    ['a negative stay count', { next: 3, startedAt: iso(T0), stay: -1 }],
+    ['a pending end that is not the page before', { next: 3, startedAt: iso(T0), end: 1 }],
     ['a list', [3]],
     ['null', null],
   ])('a damaged cursor (%s) restarts the sweep at page 1, says so, and sends one page', async (_label, sweep) => {
@@ -296,8 +304,19 @@ describe('3. stops, restarts, clocks and a damaged cursor', () => {
     expect((await w.pass()).pages()).toHaveLength(1);
   });
 
+  it('a sweep 14 days old ends as incomplete, with an info line and no damage warning, and the next sweep starts at page 1', async () => {
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const info = jest.spyOn(logger, 'info').mockImplementation(() => undefined);
+    const w = knownWorld(9, {}, { sweep: { next: 7, startedAt: iso(T0 - 14 * DAY_MS - 1) }, hour: { start: hourOf(T0 - HOUR_MS), reads: 1, posts: 0 } });
+    const p = await w.pass();
+    expect(p.pages()).toEqual([1]);
+    expect(w.turn()?.last).toEqual({ startedAt: iso(T0 - 14 * DAY_MS - 1), endedAt: iso(T0), pages: 6, end: 'incomplete' });
+    expect(warn.mock.calls.filter(([m]) => String(m).includes('damaged'))).toEqual([]);
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('older than 14 days'), expect.objectContaining({ siteId: 'sentai', page: 7 }));
+  });
+
   it('a cursor in good order is not reported, and a sweep 13 days old goes on', () => {
-    const good = { sweep: { next: 100, startedAt: iso(T0 - 13 * DAY_MS) }, hour: { start: hourOf(T0), reads: 2, posts: 1 }, hold: { since: iso(T0), state: 'denied' }, last: { startedAt: iso(T0), endedAt: iso(T0), pages: 3, end: 'end' } };
+    const good = { sweep: { next: 100, startedAt: iso(T0 - 13 * DAY_MS), fails: 2, stay: 23, end: 99 }, hour: { start: hourOf(T0), reads: 2, posts: 1 }, hold: { since: iso(T0), state: 'denied' }, last: { startedAt: iso(T0), endedAt: iso(T0), pages: 3, end: 'end' } };
     expect(readListTurn(good, T0)).toEqual({ state: good, problems: [] });
   });
 
@@ -348,12 +367,12 @@ describe('4. new products', () => {
     expect(posted).toEqual([target]);
   });
 
-  it('past the cap they wait for a later read, and the sweep moves on', async () => {
+  it('past the cap they wait for the next pass: the sweep stays on their page', async () => {
     const spec = catalog(4);
     const w = makeWorld({ sentai: spec }, { cfg: { storeEnqueueCaps: { sentai: 4 } } });
     const p = await w.pass();
     expect(p.posts()).toEqual(spec.items.slice(0, 4));
-    expect(p.store().listTurn).toMatchObject({ sweepPage: 2 });
+    expect(p.store().listTurn).toMatchObject({ sweepPage: 1 });
     expect(w.turn()?.hour).toMatchObject({ reads: 1, posts: 4 });
   });
 
@@ -373,22 +392,44 @@ describe('4. new products', () => {
     expect((await w.pass()).pages('solaris')).toEqual([1]);
     w.at(1);
     expect((await w.pass()).pages('solaris')).toEqual([1]);
-    expect(w.turn('solaris')?.sweep.next).toBe(2);
+    expect(w.turn('solaris')?.sweep.next).toBe(1);
   });
 
   it('a pass that runs into the next clock hour still posts no more than its cap', async () => {
     const start = Date.parse('2026-12-22T00:59:50.000Z');
-    const w: ReturnType<typeof makeWorld> = makeWorld({ solaris: catalog(5) }, {
+    const spec = catalog(5);
+    const unknown = [...spec.items.slice(0, 3), ...spec.items.slice(10, 13)];
+    const w: ReturnType<typeof makeWorld> = makeWorld({ solaris: spec }, {
       cfg: { ...SOLARIS, storeEnqueueCaps: { solaris: 3 } },
       start,
+      ledgers: { solaris: ledgerOf('solaris', spec.items.filter((i) => !unknown.includes(i))) },
       reply: (_s, page) => {
         if (page === 2) w.clock.set(start + 20_000);
         return undefined;
       },
     });
     const p = await w.pass();
-    expect(p.pages('solaris')).toEqual([1, 2, 3]);
-    expect(p.posts('solaris')).toHaveLength(3);
+    expect(p.pages('solaris')).toEqual([1, 2]);
+    expect(p.posts('solaris')).toEqual(unknown.slice(0, 3));
+  });
+
+  it('list reads of a pass that runs into the next clock hour count in that hour', async () => {
+    const start = Date.parse('2026-12-22T00:59:50.000Z');
+    const spec = catalog(9);
+    // A denied store, so no post moves the hour on: only the list reads do.
+    const w: ReturnType<typeof makeWorld> = makeWorld({ solaris: spec }, {
+      cfg: SOLARIS,
+      start,
+      ledgers: { solaris: ledgerOf('solaris', spec.items) },
+      health: () => ({ challengeHistory: [{ host: 'solaris.test', open: true, lastOpenedAt: iso(start), lastClearedAt: null }] }),
+      reply: (_s, page) => {
+        if (page === 1) w.clock.set(start + 20_000);
+        return undefined;
+      },
+    });
+    expect((await w.pass()).pages('solaris')).toEqual([1, 2, 3]);
+    w.clock.set(Date.parse('2026-12-22T01:30:00.000Z'));
+    expect((await w.pass()).pages('solaris')).toEqual([1]);
   });
 
   it('posts the run budget did not allow are not counted against the hour', async () => {
@@ -400,9 +441,9 @@ describe('4. new products', () => {
 
 describe('5. the end of a sweep', () => {
   it.each([
-    ['a short last page', catalog(2, 10, 4), 2, 2],
-    ['an empty page after a full one', { pageSize: 10, items: idRun('p', 100, 20) }, 3, 3],
-    ['a single short page', catalog(1, 10, 4), 1, 1],
+    ['a short last page, then an empty one', catalog(2, 10, 4), 3, 2],
+    ['an empty page after a full one, then another', { pageSize: 10, items: idRun('p', 100, 20) }, 4, 3],
+    ['a single short page, then an empty one', catalog(1, 10, 4), 2, 1],
   ])('%s ends it, and the next pass starts at page 1', async (_label, spec, passes, pages) => {
     // The empty-page case needs an engine that still says "more" on a full last page, as the stores do.
     const reply = (_s: string, page: number) => (spec.items.length === 20 && page === 2 ? { status: 200, body: { items: spec.items.slice(10).map((id) => ({ itemId: id, collectUrl: itemUrl('sentai', id) })), hasMore: true } } : undefined);
@@ -419,14 +460,14 @@ describe('5. the end of a sweep', () => {
   });
 
   it.each([
-    ['full', 101, 10],
-    ['short', 100, 4],
-  ])('page 100 (%s) is a ceiling, never the end, and page 101 is never asked for', async (_label, pages, last) => {
+    ['full: a ceiling', 101, 10, 'ceiling'],
+    ['short: the end, with no page 101 to confirm it', 100, 4, 'end'],
+  ])('page 100 %s, and page 101 is never asked for', async (_label, pages, last, end) => {
     const spec = catalog(pages, 10, last);
     const w = makeWorld({ solaris: spec }, { cfg: SOLARIS, ledgers: { solaris: ledgerOf('solaris', spec.items, { sweep: { next: 99, startedAt: iso(T0 - DAY_MS) }, hour: { start: hourOf(T0 - HOUR_MS), reads: 3, posts: 0 } }) } });
     const p = await w.pass();
     expect(p.pages('solaris')).toEqual([1, 99, 100]);
-    expect(p.store('solaris').listTurn!.sweepEnded).toMatchObject({ pages: 100, end: 'ceiling' });
+    expect(p.store('solaris').listTurn!.sweepEnded).toMatchObject({ pages: 100, end });
     w.at(1);
     expect((await w.pass()).pages('solaris')).toEqual([1, 2, 3]);
   });
@@ -447,9 +488,9 @@ describe('5. the end of a sweep', () => {
     expect((await w.pass()).store().listTurn).toMatchObject({ pages: [1], sweepPage: 4, sweepEnded: null });
   });
 
-  it('a pass whose first sweep page ends the sweep reads no second one', async () => {
+  it('a pass whose sweep ends reads no page after the confirming one', async () => {
     const w = knownWorld(1, { cfg: { listTurn: { sentai: { fixed: 0, sweep: 3 } } } });
-    expect((await w.pass()).pages()).toEqual([1]);
+    expect((await w.pass()).pages()).toEqual([1, 2]);
   });
 
   it('more than one fixed page: the sweep counts them, then goes on after them', async () => {
@@ -461,7 +502,7 @@ describe('5. the end of a sweep', () => {
 
   it('fixed pages stop at the end of a short list', async () => {
     const w = knownWorld(1, { cfg: { listTurn: { sentai: { fixed: 3, sweep: 1 } } } });
-    expect((await w.pass()).pages()).toEqual([1]);
+    expect((await w.pass()).pages()).toEqual([1, 2]);
   });
 });
 
@@ -510,13 +551,15 @@ describe('7. a denied store', () => {
 
   it('gets no record read while its list pages go on; the summary names the count and since when', async () => {
     const w = denied();
-    for (let h = 0; h < 6; h++) {
+    // 31 products: pages 1-3 full, page 4 short, page 5 empty (it confirms the end, and has nothing to ask about).
+    for (let h = 0; h < 7; h++) {
       w.at(h);
       const p = await w.pass();
       expect(p.posts()).toEqual([]);
-      expect(p.pages()).toEqual([(h % 4) + 1]);
-      expect(p.store()).toMatchObject({ siteId: 'sentai', enqueued: 0, listTurn: { held: h % 4 === 0 ? 2 : 0, holdState: 'denied', holdSince: iso(T0) } });
+      expect(p.pages()).toEqual([(h % 5) + 1]);
+      expect(p.store()).toMatchObject({ siteId: 'sentai', enqueued: 0, listTurn: { held: h % 5 === 0 ? 2 : 0, holdState: h % 5 === 4 ? 'not-read' : 'denied', holdSince: iso(T0) } });
     }
+    expect(w.turn()?.hold).toEqual({ since: iso(T0), state: 'denied' });
     expect(w.known()).not.toContain('n1');
   });
 
@@ -534,7 +577,9 @@ describe('7. a denied store', () => {
     for (let h = 1; h <= 12; h++) {
       w.at(h);
       const p = await w.pass();
-      expect(p.store().listTurn).toMatchObject({ holdState: 'clean', holdSince: null, held: 0 });
+      expect(p.store().listTurn).toMatchObject({ holdSince: null, held: 0 });
+      // An empty page asks nothing, so it says not-read.
+      expect(['clean', 'not-read']).toContain(p.store().listTurn!.holdState);
       if (p.posts().length > 0) posted.push(p.posts());
     }
     expect(posted).toEqual([fresh.slice(0, 3), fresh.slice(3, 6), fresh.slice(6)]);
@@ -560,11 +605,11 @@ describe('7. a denied store', () => {
     const w = denied();
     await w.pass();
     w.cooldown.endTrial('sentai.test');
-    for (let h = 1; h <= 4; h++) {
+    for (let h = 1; h <= 5; h++) {
       w.at(h);
       const p = await w.pass();
       expect(p.posts()).toEqual([]);
-      if (h === 4) expect(p.store().listTurn).toMatchObject({ pages: [1], held: 2, holdState: 'denied' });
+      if (h === 5) expect(p.store().listTurn).toMatchObject({ pages: [1], held: 2, holdState: 'denied' });
     }
   });
 
@@ -622,11 +667,11 @@ describe('7. a denied store', () => {
     ['unreadable stop time', [{ host: 'a.test', open: false, lastOpenedAt: 'x', lastClearedAt: iso(T0) }], 'unknown'],
     ['no open flag', [{ host: 'a.test', lastOpenedAt: iso(T0), lastClearedAt: iso(T0) }], 'unknown'],
   ])('%s', (_label, history, expected) => {
-    expect(recordHoldOf(history, 'www.a.test')).toBe(expected);
+    expect(recordHoldOf(history, 'www.a.test', T0)).toBe(expected);
   });
 
   it('a product address without a readable host is unknown', () => {
-    expect(recordHoldOf([], null)).toBe('unknown');
+    expect(recordHoldOf([], null, T0)).toBe('unknown');
   });
 
   it('a health request that hangs is given up', async () => {

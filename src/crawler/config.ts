@@ -208,6 +208,8 @@ export interface CrawlerConfig {
    * Arm the retry driver's denial gate and re-check for a store before naming it here.
    */
   listTurn?: Record<string, ListTurnPlan>;
+  /** LIST-TURN: how long the pass waits for our scraper's /health/detailed (`CRAWLER_HEALTH_TIMEOUT_MS`, default 10 s, never below 1 s). */
+  healthTimeoutMs?: number;
 }
 
 /** A UTC time-of-day window in minutes after midnight; `endMin < startMin` means it wraps past midnight. */
@@ -621,5 +623,7 @@ export function loadCrawlerConfig(env: Env = process.env, argv: string[] = proce
     // posInt: 0 would distrust every mark at once, so it keeps the default rather than re-walking every pass.
     pagePoolVisitedTtlMs: posInt(env.CRAWLER_PAGE_POOL_VISITED_TTL_H, DEFAULTS.pagePoolVisitedTtlH) * 60 * 60 * 1000,
     listTurn,
+    // A floor, because a timer too short to be answered in would hold every new product for ever (review X11).
+    healthTimeoutMs: flooredNonNegInt(env.CRAWLER_HEALTH_TIMEOUT_MS, 10_000, 1_000, 'CRAWLER_HEALTH_TIMEOUT_MS'),
   };
 }

@@ -212,6 +212,23 @@ describe('runCrawlerJob', () => {
     expect(scraper.calls.map(c => `${c.method} ${c.url.slice(SCRAPER.length)}`)).toEqual(['GET /catalog?store=shop&page=2', 'GET /health/detailed', 'POST /ingest/scrape']);
   });
 
+  it('CRAWLER_LIST_TURN: the health read waits CRAWLER_HEALTH_TIMEOUT_MS (10 s by default), so a health answer after 50 ms still lets a product go out', async () => {
+    const scraper = recordingFetch(url => (url.includes('/catalog') ? json(200, { items: [{ itemId: '1', collectUrl: 'https://shop.example/p/1' }], hasMore: true }) : json(202, { success: true, deduplicated: false })));
+    const slow: typeof fetch = async (url, init) => {
+      if (String(url).includes('/health/detailed')) {
+        // Like a real socket, it gives up when the crawler's timer aborts it.
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 50);
+          init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); });
+        });
+        return new Response(JSON.stringify({ challengeHistory: [] }), { status: 200 });
+      }
+      return scraper.fetchImpl(url, init);
+    };
+    await run(env({ CRAWLER_LIST_TURN: 'shop:0:1' }), slow);
+    expect(scraper.calls.map(c => c.method)).toEqual(['GET', 'POST']);
+  });
+
   it('a malformed CRAWLER_LIST_TURN does not start: one end line naming the entry, and nothing is fetched', async () => {
     const scraper = recordingFetch(() => json(200, {}));
     const r = await run(env({ CRAWLER_LIST_TURN: 'shop:0:99' }), scraper.fetchImpl);

@@ -91,7 +91,7 @@ import type { TraceItem } from '../telemetry.js';
 import type { CrawlerConfig, CrawlerMode } from './config.js';
 import type { Ledger, LedgerEntry, LedgerGapBand, LedgerGapOrigin, LedgerRange, LedgerRefusedPage, LedgerStore, LedgerVia } from './ledger.js';
 import { isSafeRotatingName } from '../utils/rotatingName.js';
-import { LIST_CEILING_PAGE, readListTurn, recordHoldOf, rollHour, type ChallengeHistoryReader, type ListTurnPlan, type ListTurnSummary, type RecordHold } from './listTurn.js';
+import { LIST_CEILING_PAGE, MAX_PAGE_FAILS, MAX_PAGE_STAY, readListTurn, recordHoldOf, rollHour, type ChallengeHistoryReader, type ListTurnPlan, type ListTurnSummary, type RecordHold } from './listTurn.js';
 import {
   createFileListsStateStore,
   setListsGroup,
@@ -1427,7 +1427,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       .then(() => deps.readChallengeHistory?.())
       .catch(() => undefined);
     const history = await challengeHistory;
-    const found = [...hosts].map((host) => recordHoldOf(history, host));
+    const found = [...hosts].map((host) => recordHoldOf(history, host, now()));
     return found.find((h) => h === 'denied') ?? found.find((h) => h === 'unknown') ?? 'clean';
   };
 
@@ -1435,26 +1435,32 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
    * LIST-TURN (listTurn.ts): the fixed first pages, then the next pages of the sweep, in place of the recent and
    * backfill phases.
    *   - A page counts as read, and moves the sweep on, only when it was SERVED. Any other answer ends the store's
-   *     pass, and the next pass asks for the same page.
+   *     pass, and the next pass asks for the same page. MAX_PAGE_FAILS failed asks of one sweep page in a row end
+   *     the sweep as `incomplete` (a cooling host is no ask: no request was sent).
    *   - A sweep is pages 1, 2, 3, ...: with fixed pages, those of the pass that starts it are its first ones, so
-   *     nothing is read twice. It ends at a short or empty page, or at the ceiling; the next pass starts another.
+   *     nothing is read twice. A short or empty page ends it only when the page after it is short or empty too
+   *     (page 100 has no page after it: short = the end, full = the ceiling). The next pass starts another.
    *   - Each page and each post is saved in the hour's counts before it is sent.
-   *   - A product left unposted (held, or past the cap) is not in the ledger, so the next read of its page finds
-   *     it again. That is why the sweep does not wait for it.
+   *   - New products left unposted (the cap, the run budget, a 5xx from /ingest/scrape, an unreadable health) keep
+   *     the sweep on their page for up to MAX_PAGE_STAY passes. Products HELD because the store refuses record
+   *     reads do not: they are met again on the next sweep, and the list keeps moving meanwhile.
    */
   const listTurnPhase = async (st: StoreState, plan: ListTurnPlan): Promise<void> => {
     if (!st.ledger || st.stopped) return;
     const ledger = st.ledger;
     const summary = st.summary.listTurn!;
-    const { state: turn, problems } = readListTurn(ledger.recent.listTurn, now());
+    const { state: turn, problems, aged } = readListTurn(ledger.recent.listTurn, now());
     ledger.recent.listTurn = turn;
     if (problems.length > 0) {
       logger.warn('[CRAWLER] list turn: the saved note is damaged: a bad sweep starts again at page 1, bad counts leave this hour without a request', { siteId: st.siteId, problems });
     }
+    if (aged) {
+      logger.info('[CRAWLER] list turn: the sweep is older than 14 days, so it ends as incomplete and a new one starts', { siteId: st.siteId, page: aged.next, startedAt: aged.startedAt });
+    }
 
     const heldIds = new Set<string>();
-    /** Posts the page's new items, unless record reads are held. */
-    const collect = async (items: CatalogItem[], phase: 'recent' | 'backfill'): Promise<void> => {
+    /** Posts the page's new items, unless record reads are held. Returns how many new items were left untried. */
+    const collect = async (items: CatalogItem[], phase: 'recent' | 'backfill'): Promise<number> => {
       const hold = await recordHold(items);
       const fresh = new Set(items.filter((it) => it.collectUrl && !ledger.enqueued[it.itemId] && !st.attempted.has(it.itemId)).map((it) => it.itemId));
       if (hold === 'clean') delete turn.hold;
@@ -1467,24 +1473,38 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
         st.summary.discovered += fresh.size;
         if (first) logger.warn('[CRAWLER] list turn: new products held, no record read is sent', { siteId: st.siteId, state: hold, since: turn.hold.since });
         await processPage(st, items.filter((it) => !fresh.has(it.itemId)), phase, { newOnly: true });
-        return;
+        // Denied: the store answers no record read, so waiting on the page gains nothing. Unknown: ask next pass.
+        return hold === 'unknown' ? fresh.size : 0;
       }
       turn.hour = rollHour(turn.hour, now());
       const hour = turn.hour;
       const budget: LaneBudget = { spent: 0, cap: Math.max(0, Math.min(fresh.size, st.enqueueCap - st.posts, st.enqueueCap - hour.posts)) };
       hour.posts += budget.cap;
-      if (budget.cap > 0 && !(await persist(st))) return;
-      const { newCount } = await processPage(st, items, phase, { newOnly: true, budget });
+      if (budget.cap > 0 && !(await persist(st))) return fresh.size;
+      const { newCount, accepted, rejected } = await processPage(st, items, phase, { newOnly: true, budget });
       hour.posts -= budget.cap - budget.spent;
       st.posts += budget.spent;
       if (phase === 'recent') st.summary.recentNew += newCount;
+      return fresh.size - accepted - rejected;
     };
 
-    const endSweep = (startedAt: string, pages: number, end: 'end' | 'ceiling'): void => {
+    const endSweep = (startedAt: string, pages: number, end: 'end' | 'ceiling' | 'incomplete'): void => {
       delete turn.sweep;
       turn.last = summary.sweepEnded = { startedAt, endedAt: iso(), pages, end };
       logger.info('[CRAWLER] list turn: sweep ended', { siteId: st.siteId, ...turn.last });
     };
+
+    /** Where the sweep goes after its page `page` was served and every new product on it was dealt with. */
+    const advance = (sweep: NonNullable<typeof turn.sweep>, page: number, goesOn: boolean): void => {
+      const { startedAt } = sweep;
+      if (goesOn && page >= LIST_CEILING_PAGE) endSweep(startedAt, page, 'ceiling');
+      else if (goesOn) turn.sweep = { next: page + 1, startedAt };
+      else if (sweep.end !== undefined) endSweep(startedAt, sweep.end, 'end');
+      else if (page >= LIST_CEILING_PAGE) endSweep(startedAt, page, 'end');
+      else turn.sweep = { next: page + 1, startedAt, end: page };
+    };
+    /** The sweep stays on its page this pass: no further sweep page is read. */
+    let halted = false;
 
     /** Reads one page. Undefined = the store's pass is over; else whether the list goes on after it. */
     const read = async (page: number, phase: 'recent' | 'backfill'): Promise<boolean | undefined> => {
@@ -1499,7 +1519,18 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       const askedAt = iso();
       if (!(await persist(st))) return undefined;
       const out = await fetchPage(st, page, phase);
-      if (out.kind !== 'page') return undefined;
+      if (out.kind !== 'page') {
+        const failing = turn.sweep;
+        if (failing && page === failing.next && out.reason === 'failed') {
+          const fails = (failing.fails ?? 0) + 1;
+          if (fails >= MAX_PAGE_FAILS) {
+            logger.warn('[CRAWLER] list turn: a sweep page failed 3 times in a row, so the sweep ends incomplete; it is asked again when the next sweep reaches it', { siteId: st.siteId, page });
+            endSweep(failing.startedAt, page - 1, 'incomplete');
+          } else turn.sweep = { ...failing, fails };
+          await persist(st);
+        }
+        return undefined;
+      }
       const sweep = turn.sweep ?? { next: 1, startedAt: askedAt };
       if (out.pageCap) {
         if (page === 1) refuseRecentPageCap(st, page);
@@ -1517,12 +1548,18 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       st.summary.pagesFetched++;
       if (phase === 'recent') st.summary.recentPages++;
       else st.summary.backfillPages++;
-      await collect(out.items, phase);
+      const left = await collect(out.items, phase);
       const goesOn = out.hasMore && out.items.length > 0;
       if (page === sweep.next) {
-        if (page >= LIST_CEILING_PAGE) endSweep(sweep.startedAt, page, 'ceiling');
-        else if (!goesOn) endSweep(sweep.startedAt, page, 'end');
-        else turn.sweep = { next: page + 1, startedAt: sweep.startedAt };
+        const stay = left > 0 ? (sweep.stay ?? 0) + 1 : 0;
+        if (stay > 0 && stay < MAX_PAGE_STAY) {
+          const { fails: _served, ...kept } = sweep;
+          turn.sweep = { ...kept, stay };
+          halted = true;
+        } else {
+          if (stay > 0) logger.warn('[CRAWLER] list turn: new products left behind on a page the sweep waited on for 24 passes', { siteId: st.siteId, page, passes: stay, left });
+          advance(sweep, page, goesOn);
+        }
       }
       ledger.recent.lastRunAt = iso();
       ledger.recent.lastNewCount = st.summary.recentNew;
@@ -1535,7 +1572,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       if (goesOn === undefined) return;
       if (!goesOn) break;
     }
-    for (let i = 0; i < plan.sweep && !summary.sweepEnded; i++) {
+    for (let i = 0; i < plan.sweep && !summary.sweepEnded && !halted; i++) {
       if ((await read(turn.sweep?.next ?? 1, 'backfill')) === undefined) return;
     }
   };
