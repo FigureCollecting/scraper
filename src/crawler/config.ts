@@ -15,6 +15,7 @@
  */
 
 import { logger } from '../utils/logger.js';
+import { parseListTurn, type ListTurnPlan } from './listTurn.js';
 
 /**
  * One phase a pass may run.
@@ -201,6 +202,14 @@ export interface CrawlerConfig {
   pagePoolLookahead?: number;
   /** BACKFILL PAGE POOL: how long a visited mark above the cursor is trusted (`CRAWLER_PAGE_POOL_VISITED_TTL_H`, default 72 h). */
   pagePoolVisitedTtlMs?: number;
+  /**
+   * LIST-TURN (`CRAWLER_LIST_TURN`, csv of `siteId:fixedPages:sweepPages`; listTurn.ts): these stores read their
+   * first pages and the next pages of a sweep instead of the recent and backfill phases. Absent or empty = none.
+   * Arm the retry driver's denial gate and re-check for a store before naming it here.
+   */
+  listTurn?: Record<string, ListTurnPlan>;
+  /** LIST-TURN: how long the pass waits for our scraper's /health/detailed (`CRAWLER_HEALTH_TIMEOUT_MS`, default 10 s, never below 1 s). */
+  healthTimeoutMs?: number;
 }
 
 /** A UTC time-of-day window in minutes after midnight; `endMin < startMin` means it wraps past midnight. */
@@ -543,6 +552,20 @@ export function loadCrawlerConfig(env: Env = process.env, argv: string[] = proce
   const backfillPagesPerRun = posInt(env.CRAWLER_BACKFILL_PAGES_PER_RUN, DEFAULTS.backfillPagesPerRun);
   const ledgerDir = (env.CRAWLER_LEDGER_DIR ?? '').trim() || DEFAULTS.ledgerDir;
   const listsAlternate = parseListsAlternate(env.CRAWLER_LISTS_ALTERNATE);
+  const listTurn = parseListTurn(env.CRAWLER_LIST_TURN, stores);
+  const maxReobservePerStore = nonNegInt(env.CRAWLER_MAX_REOBSERVE_PER_STORE, DEFAULTS.maxReobservePerStore);
+  const storeReobserveCaps = parseStoreCaps(env.CRAWLER_STORE_REOBSERVE_CAPS, 'CRAWLER_STORE_REOBSERVE_CAPS');
+  // Other lanes would send a listed store requests its setting does not count, so together they refuse to start.
+  for (const siteId of Object.keys(listTurn)) {
+    const clash = !phases.includes('recent')
+      ? 'needs a CRAWLER_MODE with the recent phase'
+      : csv(env.CRAWLER_RANGE_STORES ?? '').includes(siteId)
+        ? 'cannot be combined with CRAWLER_RANGE_STORES'
+        : (storeReobserveCaps[siteId] ?? maxReobservePerStore) > 0
+          ? 'cannot be combined with a re-observe cap (set CRAWLER_STORE_REOBSERVE_CAPS to 0 for it)'
+          : undefined;
+    if (clash) throw new Error(`CRAWLER_LIST_TURN: ${siteId} ${clash}`);
+  }
 
   return {
     scraperServiceUrl,
@@ -570,8 +593,8 @@ export function loadCrawlerConfig(env: Env = process.env, argv: string[] = proce
     // Hours, not ms: the operator reasons about this window in hours ("re-price nothing twice in a
     // shift"), and an explicit 0 is honoured — it means "age is no bar", not "revert to 12 h".
     reobserveMinAgeMs: nonNegInt(env.CRAWLER_REOBSERVE_MIN_AGE_H, DEFAULTS.reobserveMinAgeH) * 60 * 60 * 1000,
-    maxReobservePerStore: nonNegInt(env.CRAWLER_MAX_REOBSERVE_PER_STORE, DEFAULTS.maxReobservePerStore),
-    storeReobserveCaps: parseStoreCaps(env.CRAWLER_STORE_REOBSERVE_CAPS, 'CRAWLER_STORE_REOBSERVE_CAPS'),
+    maxReobservePerStore,
+    storeReobserveCaps,
     reobserveDryRun: boolFlag(env.CRAWLER_REOBSERVE_DRY_RUN) || aliasDryRun || argv.includes('--dry-run'),
     // Hours, like the re-observe window and for the same reason: the operator reasons about this
     // cadence in hours ("once a day"), and an explicit 0 is honoured as "every run" rather than
@@ -599,5 +622,8 @@ export function loadCrawlerConfig(env: Env = process.env, argv: string[] = proce
     })(),
     // posInt: 0 would distrust every mark at once, so it keeps the default rather than re-walking every pass.
     pagePoolVisitedTtlMs: posInt(env.CRAWLER_PAGE_POOL_VISITED_TTL_H, DEFAULTS.pagePoolVisitedTtlH) * 60 * 60 * 1000,
+    listTurn,
+    // A floor, because a timer too short to be answered in would hold every new product for ever (review X11).
+    healthTimeoutMs: flooredNonNegInt(env.CRAWLER_HEALTH_TIMEOUT_MS, 10_000, 1_000, 'CRAWLER_HEALTH_TIMEOUT_MS'),
   };
 }

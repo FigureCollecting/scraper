@@ -15,8 +15,9 @@
  *                 refused?: { page, failures, at }, updatedAt? }, // a refused page, asked again later
  *     recent:   { lastRunAt?, lastNewCount?,
  *                 pagePool?: { visited: [[from, to, at], ...],      // backfill page pool (QB-U24): pages
- *                              drift?: { ids, pageSize } } },     // above backfill.cursor already visited,
+ *                              drift?: { ids, pageSize } },       // above backfill.cursor already visited,
  *                                                                  // and drift not yet applied to them
+ *                 listTurn?: { sweep?, last?, hour?, hold? } },    // LIST-TURN stores (listTurn.ts)
  *     range?:   { cursor: number|null,      // next id to walk DOWNWARD; 0 = the id floor was reached
  *                 frontier?, seed?, updatedAt?,     // OPTIONAL: absent on a store that never range-walked
  *                 reanchoredAt?,                    // when the frontier was last moved up (D5)
@@ -33,6 +34,7 @@
  */
 import { promises as nodeFs } from 'fs';
 import * as path from 'path';
+import type { LedgerListTurn } from './listTurn.js';
 import type { LedgerPagePool } from './pagePool.js';
 
 export const LEDGER_VERSION = 1 as const;
@@ -173,6 +175,8 @@ export interface LedgerRecent {
    * not a safe integer) makes the pool ignore it whole with a WARN, never 'corrupt'.
    */
   pagePool?: LedgerPagePool;
+  /** LIST-TURN's sweep cursor, request counts and hold (listTurn.ts), here for the same reason; checked by readListTurn. */
+  listTurn?: LedgerListTurn;
 }
 
 export interface Ledger {

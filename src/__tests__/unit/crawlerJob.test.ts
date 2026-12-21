@@ -8,7 +8,7 @@
  * The scraper is a recording fetch (or, for the real entrypoint, a server on localhost) and the ingest server is a stand-in
  * on localhost: nothing here reaches a store.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { crawlerCounts, runCrawlerJob } from '../../crawler/job';
@@ -186,6 +186,54 @@ describe('runCrawlerJob', () => {
     expect(lines[lines.length - 1]).toMatchObject({ event: 'job.end', code: 'ok', discovered: 0 });
     expect(seen).toHaveLength(1);
     expect(seen[0]?.traceparent).toMatch(new RegExp(`^00-${String(lines[0]?.trace_id)}-[0-9a-f]{16}-01$`));
+  });
+
+  it('CRAWLER_LIST_TURN: reads health from our own scraper, holds or posts by it, and keeps its place in the ledger file', async () => {
+    let history: unknown = [{ host: 'shop.example', open: false, lastOpenedAt: '2026-12-20T00:00:00.000Z', lastClearedAt: null }];
+    const scraper = recordingFetch(url => (url.includes('/health/detailed') ? json(200, { challengeHistory: history })
+      : url.includes('/catalog') ? json(200, { items: [{ itemId: '1', collectUrl: 'https://shop.example/p/1' }], hasMore: true })
+        : json(202, { success: true, deduplicated: false })));
+    const e = env({ CRAWLER_LIST_TURN: 'shop:0:1' });
+    const first = await run(e, scraper.fetchImpl);
+    expect(first.thrown).toBeUndefined();
+    expect(scraper.calls.map(c => `${c.method} ${c.url.slice(SCRAPER.length)}`)).toEqual(['GET /catalog?store=shop&page=1', 'GET /health/detailed']);
+    // fc-shared prints a nested value as JSON text.
+    expect(JSON.parse(String(first.lines.find(l => l.msg === 'store summary')?.list_turn))).toMatchObject({ held: 1, holdState: 'denied', holdSince: expect.any(String) });
+    const file = path.join(dir, 'shop.json');
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    expect(saved.recent.listTurn).toMatchObject({ sweep: { next: 2 }, hour: { reads: 1, posts: 0 }, hold: { state: 'denied' } });
+
+    // The next hour, after a clean record read.
+    saved.recent.listTurn.hour.start = '2026-12-20T00:00:00.000Z';
+    writeFileSync(file, JSON.stringify(saved));
+    history = [];
+    scraper.calls.length = 0;
+    await run(e, scraper.fetchImpl);
+    expect(scraper.calls.map(c => `${c.method} ${c.url.slice(SCRAPER.length)}`)).toEqual(['GET /catalog?store=shop&page=2', 'GET /health/detailed', 'POST /ingest/scrape']);
+  });
+
+  it('CRAWLER_LIST_TURN: the health read waits CRAWLER_HEALTH_TIMEOUT_MS (10 s by default), so a health answer after 50 ms still lets a product go out', async () => {
+    const scraper = recordingFetch(url => (url.includes('/catalog') ? json(200, { items: [{ itemId: '1', collectUrl: 'https://shop.example/p/1' }], hasMore: true }) : json(202, { success: true, deduplicated: false })));
+    const slow: typeof fetch = async (url, init) => {
+      if (String(url).includes('/health/detailed')) {
+        // Like a real socket, it gives up when the crawler's timer aborts it.
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 50);
+          init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); });
+        });
+        return new Response(JSON.stringify({ challengeHistory: [] }), { status: 200 });
+      }
+      return scraper.fetchImpl(url, init);
+    };
+    await run(env({ CRAWLER_LIST_TURN: 'shop:0:1' }), slow);
+    expect(scraper.calls.map(c => c.method)).toEqual(['GET', 'POST']);
+  });
+
+  it('a malformed CRAWLER_LIST_TURN does not start: one end line naming the entry, and nothing is fetched', async () => {
+    const scraper = recordingFetch(() => json(200, {}));
+    const r = await run(env({ CRAWLER_LIST_TURN: 'shop:0:99' }), scraper.fetchImpl);
+    expect(String(r.thrown)).toContain('CRAWLER_LIST_TURN entry "shop:0:99" needs 1 to 10 sweep pages');
+    expect(scraper.calls).toEqual([]);
   });
 
   it('a run that cannot start (an unknown CRAWLER_MODE) is one start and one end, code=error, rethrown, and fetches nothing', async () => {
