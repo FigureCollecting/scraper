@@ -17,6 +17,7 @@ import { loadCrawlerConfig } from './config.js';
 import { runCrawlerPass, type CrawlerSummary, type FetchLike } from './crawler.js';
 import { createFileLedgerStore } from './ledger.js';
 import { createFileListsStateStore } from './listsState.js';
+import { createHealthChallengeReader } from './listTurn.js';
 import { createFilePassRingStore, createHealthHostClockReader } from './passStrategy.js';
 
 export interface CrawlerJobOptions {
@@ -78,6 +79,7 @@ export async function runCrawlerJob(options: CrawlerJobOptions = {}): Promise<Cr
       pagePool: config.pagePool,
       pagePoolLookahead: config.pagePoolLookahead,
       pagePoolVisitedTtlH: (config.pagePoolVisitedTtlMs ?? 0) / 3_600_000,
+      listTurn: config.listTurn,
     });
     // The durable fetch-failure ledger (INGEST_BASE_URL + REPORT_FETCH_FAILURES). Null = off, and
     // every emit point in the pass is a no-op.
@@ -90,6 +92,8 @@ export async function runCrawlerJob(options: CrawlerJobOptions = {}): Promise<Cr
       // and `<siteId>.passes.ndjson` beside the ledgers.
       readHostClock: createHealthHostClockReader(config.scraperServiceUrl, httpFetch, config.requestTimeoutMs),
       passRing: createFilePassRingStore(config.ledgerDir),
+      // LIST-TURN: used only when CRAWLER_LIST_TURN names a store, at most once a pass.
+      readChallengeHistory: createHealthChallengeReader(config.scraperServiceUrl, httpFetch, config.requestTimeoutMs),
       ...(reporter ? { reportFailure: (report) => reporter.report(report) } : {}),
       traceItem: itemTracer(run),
     });
