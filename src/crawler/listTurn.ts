@@ -58,17 +58,32 @@ export interface LedgerListTurn {
    * The sweep under way: the next page to read, and when its page 1 was asked for. Absent = the next pass starts one.
    * `fails`: asks of `next` in a row that failed (MAX_PAGE_FAILS ends the sweep). `stay`: passes that read `next` and
    * left new products on it untried (MAX_PAGE_STAY moves on). `end`: the short or empty page `next` must confirm.
+   * `skipped`: pages this sweep skipped (see `failedPages`); such a sweep never ends as `end` or `ceiling`.
    */
-  sweep?: { next: number; startedAt: string; fails?: number; stay?: number; end?: number };
+  sweep?: { next: number; startedAt: string; fails?: number; stay?: number; end?: number; skipped?: number[] };
   /**
    * The last sweep that ended: `end` = a short or empty page confirmed by the page after it, `ceiling` = page 100 was
-   * full or the platform refused the next one, `incomplete` = given up (a page that kept failing, or 14 days old).
+   * full or the platform refused the next one, both with every page read; `incomplete` = given up (a page that kept
+   * failing, or 14 days old), or it skipped the pages named in `skipped`.
    */
-  last?: { startedAt: string; endedAt: string; pages: number; end: 'end' | 'ceiling' | 'incomplete' };
+  last?: { startedAt: string; endedAt: string; pages: number; end: 'end' | 'ceiling' | 'incomplete'; skipped?: number[] };
   /** What this clock hour (UTC) has spent. Saved BEFORE each request, so a killed pass run again cannot repeat it. */
   hour?: { start: string; reads: number; posts: number };
   /** Record reads are held, and since when. */
   hold?: { since: string; state: Exclude<RecordHold, 'clean'> };
+  /**
+   * Pages sweeps ended `incomplete` at (it failed MAX_PAGE_FAILS times), each with the sweeps in a row that did so,
+   * oldest first, at most MAX_FAILED_PAGES. A sweep that passes a page (reads or skips it) clears its count; one
+   * that ends before it leaves it. At SKIP_AFTER_SWEEPS the next sweep skips that page once, so no number of such
+   * pages can hide the pages after them for good.
+   */
+  failedPages?: Array<{ page: number; sweeps: number }>;
+  /**
+   * Products whose post failed (a 5xx or no answer), oldest first, at most MAX_FAILING_IDS: `fails` = passes it
+   * failed in, `sweep` = the `startedAt` of the sweep it was last tried in. From MAX_PAGE_STAY fails it no longer
+   * holds its page: it is tried once a sweep, after the page's other new products. A success forgets it.
+   */
+  failing?: Array<{ id: string; fails: number; sweep: string }>;
 }
 
 const HOUR_MS = 3_600_000;
@@ -79,6 +94,12 @@ const MAX_SWEEP_AGE_MS = 14 * DAY_MS;
 export const MAX_PAGE_FAILS = 3;
 /** Passes the sweep stays on a page whose new products were not all tried. */
 export const MAX_PAGE_STAY = 24;
+/** Sweeps in a row that ended incomplete at one page before the next sweep skips it once. */
+export const SKIP_AFTER_SWEEPS = 2;
+/** Pages with a count of incomplete sweeps that the note keeps; the oldest goes first. */
+export const MAX_FAILED_PAGES = 20;
+/** Products whose post keeps failing that the note remembers; the oldest goes first. */
+export const MAX_FAILING_IDS = 200;
 /** A stop that closed this long ago, with none since, no longer holds record reads. */
 export const QUIET_MS = 48 * HOUR_MS;
 /** A count no cap reaches: the hour is spent. */
@@ -118,14 +139,15 @@ export function readListTurn(
 
   const state: LedgerListTurn & { hour: Hour } = { hour: spent };
   let aged: NonNullable<LedgerListTurn['sweep']> | undefined;
-  const { sweep, hour, last, hold } = raw;
+  const { sweep, hour, last, hold, failedPages, failing } = raw;
   if (isPlainObject(sweep)) {
     const startedAt = timeOf(sweep.startedAt);
-    const { next, fails, stay, end } = sweep;
+    const { next, fails, stay, end, skipped } = sweep;
     const optional = (v: unknown): boolean => v === undefined || isCount(v);
     if (
       isCount(next) && next >= 1 && next <= LIST_CEILING_PAGE && startedAt <= nowMs + DAY_MS &&
-      optional(fails) && optional(stay) && (end === undefined || (isCount(end) && end >= 1 && end === next - 1))
+      optional(fails) && optional(stay) && (end === undefined || (isCount(end) && end >= 1 && end === next - 1)) &&
+      (skipped === undefined || (Array.isArray(skipped) && skipped.every((p) => isCount(p) && p >= 1 && p < next)))
     ) {
       const kept = {
         next,
@@ -133,11 +155,12 @@ export function readListTurn(
         ...(fails !== undefined ? { fails: fails as number } : {}),
         ...(stay !== undefined ? { stay: stay as number } : {}),
         ...(end !== undefined ? { end: end as number } : {}),
+        ...(skipped !== undefined ? { skipped: skipped as number[] } : {}),
       };
       if (startedAt >= nowMs - MAX_SWEEP_AGE_MS) state.sweep = kept;
       else {
         aged = kept;
-        state.last = { startedAt: kept.startedAt, endedAt: iso(nowMs), pages: next - 1, end: 'incomplete' };
+        state.last = { startedAt: kept.startedAt, endedAt: iso(nowMs), pages: next - 1, end: 'incomplete', ...(kept.skipped ? { skipped: kept.skipped } : {}) };
       }
     }
   }
@@ -147,6 +170,23 @@ export function readListTurn(
   } else problems.push('hour');
   if (!state.last && isPlainObject(last) && isCount(last.pages)) state.last = last as unknown as LedgerListTurn['last'];
   if (isPlainObject(hold) && Number.isFinite(timeOf(hold.since))) state.hold = hold as unknown as LedgerListTurn['hold'];
+  // An aged sweep ended without failing at a page: every row of incomplete ends is broken.
+  if (!aged && Array.isArray(failedPages)) {
+    const seen = new Set<number>();
+    const kept = failedPages
+      .filter((f) => isPlainObject(f) && isCount(f.page) && f.page >= 1 && f.page <= LIST_CEILING_PAGE && isCount(f.sweeps) && f.sweeps >= 1)
+      .filter((f) => !seen.has(f.page as number) && seen.add(f.page as number))
+      .slice(-MAX_FAILED_PAGES)
+      .map((f) => ({ page: f.page as number, sweeps: f.sweeps as number }));
+    if (kept.length > 0) state.failedPages = kept;
+  }
+  if (Array.isArray(failing)) {
+    const kept = failing
+      .filter((f) => isPlainObject(f) && typeof f.id === 'string' && f.id !== '' && isCount(f.fails) && Number.isFinite(timeOf(f.sweep)))
+      .slice(-MAX_FAILING_IDS)
+      .map((f) => ({ id: f.id as string, fails: f.fails as number, sweep: f.sweep as string }));
+    if (kept.length > 0) state.failing = kept;
+  }
   return { state, problems, ...(aged ? { aged } : {}) };
 }
 
@@ -199,6 +239,8 @@ export interface ListTurnSummary {
   sweepEnded: LedgerListTurn['last'] | null;
   /** This clock hour's list reads were spent before the pass was done. */
   hourSpent: boolean;
+  /** Sweep pages skipped this pass without a request (see LedgerListTurn.failedPages). */
+  skipped: number[];
   /** New products met this pass and not posted because record reads are held. */
   held: number;
   /** `not-read` = no list page with products was served, so nothing asked. */
