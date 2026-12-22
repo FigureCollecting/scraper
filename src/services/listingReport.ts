@@ -21,7 +21,7 @@
  *   the message is built once: a retry re-sends the same bytes (the spine's idempotency key holds read_at).
  */
 import type { ExtractionRuleset } from '@figurecollecting/scraper-plugin-contract';
-import { create } from '@bufbuild/protobuf';
+import { create, toBinary } from '@bufbuild/protobuf';
 import { ListingPageSchema, ListingPageOutcome, type ListingPage, type ListingItem } from '@figurecollecting/ingest-contract';
 import { normalizeHost } from './challengeCooldown.js';
 import { ListingReporter, type ListingSendOutcome } from './listingReporter.js';
@@ -35,6 +35,14 @@ export const MAX_LIST_REPORTS_IN_FLIGHT = 4;
 
 /** The largest body parsed. A full page of 250 products is about 1 MB. */
 export const MAX_REPORTED_PAGE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The largest encoded ListingPage sent. The ruleset's parser has no size cap, and Connect's own limit is about
+ * 4 GiB, so this names one: 4 MiB, gRPC's default receive limit. The store fixtures encode to 230-670 bytes a
+ * product, so a FULL page of 250 is at most about 170 KB. A page over it is not sent and is counted lost (messageTooLarge); it is never cut to fit, for a
+ * short page would look like the list's last page.
+ */
+export const MAX_LISTING_MESSAGE_BYTES = 4 * 1024 * 1024;
 
 /** The contract's bound on a page: its page_limit and its items. */
 export const MAX_PAGE_LIMIT = 250;
@@ -113,8 +121,10 @@ export interface ListingReportView {
   skipped: Record<ListSkipReason, number>;
   /** Retries made (tries past the first). */
   retried: number;
-  /** Pages given up on after their retries. */
+  /** Pages never taken by the spine: given up on after their retries, or never sent for their size. */
   lost: number;
+  /** `lost` by reason: `spine` (the RPC failed), `messageTooLarge` (over MAX_LISTING_MESSAGE_BYTES, not sent). */
+  lostBy: { spine: number; messageTooLarge: number };
   /** Pages the spine refused as INVALID_ARGUMENT. */
   invalid: number;
   /** Acks that broke written + unchanged + superseded == items. */
@@ -132,6 +142,8 @@ export interface ListingReportDeps {
   now?: () => number;
   log?: (message: string) => void;
   warn?: (message: string) => void;
+  /** The encoded message cap (tests); MAX_LISTING_MESSAGE_BYTES by default. */
+  maxMessageBytes?: number;
 }
 
 /** The page size asked for, from the URL's `limit`: 1..250, else undefined (the contract needs one). */
@@ -246,6 +258,7 @@ export class ListingReport {
     skipped: zeros(SKIP_REASONS),
     retried: 0,
     lost: 0,
+    lostBy: { spine: 0, messageTooLarge: 0 },
     invalid: 0,
     spineFault: 0,
   };
@@ -355,12 +368,20 @@ export class ListingReport {
       ...(answer.ruleset.version !== undefined ? { rulesetVersion: answer.ruleset.version } : {}),
       items,
     });
+    const line = `${sanitizeForLog(siteId)} page ${page}: ${outcome.toUpperCase()}${why ? ` (${why})` : ''} status=${status} items=${items.length} sweep=${carriesSweep ? sweep.id : 'none'}`;
+    const cap = this.deps.maxMessageBytes ?? MAX_LISTING_MESSAGE_BYTES;
+    const bytes = toBinary(ListingPageSchema, message).byteLength;
+    if (bytes > cap) {
+      this.stats.lost += 1;
+      this.stats.lostBy.messageTooLarge += 1;
+      this.warn(`[LIST-REPORT] WARN ${sanitizeForLog(siteId)} page ${page}: ${outcome.toUpperCase()} message of ${bytes} bytes is over the ${cap}-byte cap: not sent (lost); ${line}`);
+      return;
+    }
     this.stats.sent += 1;
     this.stats.outcomes[outcome] += 1;
     if (why !== undefined) this.stats.unreadable[why] += 1;
     const out = await this.deps.sender.send(message);
     this.stats.retried += Math.max(0, out.tries - 1);
-    const line = `${sanitizeForLog(siteId)} page ${page}: ${outcome.toUpperCase()}${why ? ` (${why})` : ''} status=${status} items=${items.length} sweep=${carriesSweep ? sweep.id : 'none'}`;
     if (out.result === 'acked') {
       this.stats.acked.pages += 1;
       this.stats.acked.written += out.ack.written;
@@ -372,6 +393,7 @@ export class ListingReport {
       this.stats.invalid += 1;
     } else if (out.result === 'lost') {
       this.stats.lost += 1;
+      this.stats.lostBy.spine += 1;
     } else {
       this.skip('disabled');
     }
@@ -408,6 +430,7 @@ export class ListingReport {
       skipped: { ...s.skipped },
       retried: s.retried,
       lost: s.lost,
+      lostBy: { ...s.lostBy },
       invalid: s.invalid,
       spineFault: s.spineFault,
     };
@@ -439,6 +462,7 @@ const OFF_VIEW = (): ListingReportView => ({
   skipped: zeros(SKIP_REASONS),
   retried: 0,
   lost: 0,
+  lostBy: { spine: 0, messageTooLarge: 0 },
   invalid: 0,
   spineFault: 0,
 });

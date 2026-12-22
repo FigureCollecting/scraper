@@ -6,7 +6,7 @@
  */
 import express from 'express';
 import request from 'supertest';
-import { create, toBinary } from '@bufbuild/protobuf';
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { ListingPageAckSchema, ListingPageOutcome, ListingPageSchema, type ListingPage } from '@figurecollecting/ingest-contract';
 import { assembleCatalog } from '../../driver/assembleCatalog';
 import { buildProfileRegistry } from '../../driver/profileRegistry';
@@ -16,6 +16,7 @@ import { MaxPagesGuard } from '../../services/maxPagesGuard';
 import {
   ListingReport,
   MAX_LIST_REPORTS_IN_FLIGHT,
+  MAX_LISTING_MESSAGE_BYTES,
   MAX_REPORTED_PAGE_BYTES,
   checkFacts,
   getListingReport,
@@ -669,6 +670,102 @@ describe('L11: read_at strictly increasing per (store, page)', () => {
     report.offer({ siteId: 'shop', page: 1, url: listUrl(1), status: 200, outcome: 'served', body: listBody(3), ruleset: { extractListingFacts: strictFacts } });
     await report.settled();
     expect(seen[1]).toEqual(seen[0]);
+  });
+});
+
+describe('U5b-C1: a message past the cap is never sent and never truncated', () => {
+  const served = (report: ListingReport, body: string, parse: (b: string) => unknown = strictFacts) =>
+    report.offer({ siteId: 'shop', page: 1, url: listUrl(1), status: 200, outcome: 'served', body, ruleset: { extractListingFacts: parse as any } });
+
+  it('the cap is named, above a real FULL page and below the body cap', () => {
+    expect(MAX_LISTING_MESSAGE_BYTES).toBe(4 * 1024 * 1024);
+    const full = create(ListingPageSchema, { site: 'shop', url: listUrl(1), page: 1, pageLimit: 250, readAt: SWEEP, outcome: ListingPageOutcome.SERVED, httpStatus: 200 });
+    const facts = strictFacts(listBody(250)) as any;
+    const checked = checkFacts(facts, 250, listUrl(1), listBody(250));
+    expect(checked.ok).toBe(true);
+    const size = toBinary(ListingPageSchema, { ...full, items: (checked as any).items }).byteLength;
+    expect(size).toBeLessThan(MAX_LISTING_MESSAGE_BYTES / 10);
+    expect(MAX_LISTING_MESSAGE_BYTES).toBeLessThan(MAX_REPORTED_PAGE_BYTES);
+  });
+
+  it('a FULL page whose facts encode past the cap (a body under the body cap): nothing sent, lost with its reason, a WARN line', async () => {
+    const s = spine();
+    const report = new ListingReport('shop', { sender: s.sender, now: () => T0 });
+    // 250 products x 18 tags x 1,000 bytes: about 4.5 MB of facts from a body of about 4.6 MB (under 8 MiB).
+    const body = listBody(250, 1, (p, i) => ({ ...p, tags: Array.from({ length: 18 }, (_, t) => `${i}-${t}-`.padEnd(1_000, 'x')) }));
+    expect(Buffer.byteLength(body)).toBeLessThan(MAX_REPORTED_PAGE_BYTES);
+    const parse = jest.fn(strictFacts);
+    served(report, body, parse);
+    await report.settled();
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(s.pages).toHaveLength(0);
+    expect(report.view()).toMatchObject({ sent: 0, lost: 1, lostBy: { spine: 0, messageTooLarge: 1 }, inFlight: 0, outcomes: { served: 0, refused: 0, unreadable: 0 } });
+    expect(logs).toContainEqual(expect.stringMatching(/\[LIST-REPORT\] WARN shop page 1: SERVED message of \d+ bytes is over the 4194304-byte cap: not sent \(lost\)/));
+  });
+
+  it('at the boundary: a message of exactly the cap goes whole; one byte over goes not at all (never cut to fit)', async () => {
+    const probe = spine();
+    const sizing = new ListingReport('shop', { sender: probe.sender, now: () => T0 });
+    served(sizing, listBody(3));
+    await sizing.settled();
+    const exact = toBinary(ListingPageSchema, probe.pages[0]).byteLength;
+
+    const at = spine();
+    const fits = new ListingReport('shop', { sender: at.sender, now: () => T0, maxMessageBytes: exact });
+    served(fits, listBody(3));
+    await fits.settled();
+    expect(at.pages.map((p) => [p.outcome, p.items.length])).toEqual([[ListingPageOutcome.SERVED, 3]]);
+
+    const over = spine();
+    const tight = new ListingReport('shop', { sender: over.sender, now: () => T0, maxMessageBytes: exact - 1 });
+    served(tight, listBody(3));
+    await tight.settled();
+    expect(over.pages).toHaveLength(0);
+    expect(tight.view()).toMatchObject({ sent: 0, lost: 1, lostBy: { messageTooLarge: 1 } });
+  });
+
+  it('a page the spine lost after its retries is lost by the spine, not by size', async () => {
+    const s = spine({ result: 'lost' });
+    const report = new ListingReport('shop', { sender: s.sender });
+    served(report, listBody(3));
+    await report.settled();
+    expect(report.view()).toMatchObject({ lost: 1, lostBy: { spine: 1, messageTooLarge: 0 } });
+  });
+
+  it('the health view when off carries the same lostBy keys at zero', () => {
+    expect(listingReportView().lostBy).toEqual({ spine: 0, messageTooLarge: 0 });
+  });
+});
+
+describe('U5b-C2: tags pass through byte-exact; available is never derived from tags', () => {
+  const TAGS = ['Sold Out', 'sold out', ' Pre-Order ', '', 'In Stock', 'available', 'A', 'A', 'Cafe\u0301', 'Caf\u00e9', '\u9650\u5b9a \ud83c\udf81', 'out-of-stock'];
+
+  it('every tag reaches the wire as the parser gave it: order, case, spaces, empties, repeats and Unicode form kept', async () => {
+    const e = engine(() => ({ status: 200, body: listBody(2, 1, (p) => ({ ...p, tags: TAGS })) }));
+    await e.get(1);
+    await e.settled();
+    expect(e.pages).toHaveLength(1);
+    const wire = fromBinary(ListingPageSchema, toBinary(ListingPageSchema, e.pages[0]));
+    for (const item of wire.items) {
+      expect(item.tags!.values).toEqual(TAGS);
+      expect(item.tags!.values.map((t) => Buffer.from(t, 'utf8').toString('hex'))).toEqual(TAGS.map((t) => Buffer.from(t, 'utf8').toString('hex')));
+    }
+  });
+
+  it('available is the variant\'s own value, whatever the tags say; absent stays absent', async () => {
+    const variants = (n: number, a: Array<boolean | undefined>) => a.map((available, k) => ({ id: 40_000_000_000_000 + 10 * n + k, title: `V${k}`, price: '10.00', ...(available === undefined ? {} : { available }) }));
+    const body = JSON.stringify({ products: [
+      { ...product(1), tags: ['Sold Out', 'out-of-stock'], variants: variants(1, [true, undefined]) },
+      { ...product(2), tags: ['In Stock', 'available'], variants: variants(2, [false, undefined]) },
+      { ...product(3), tags: ['Sold Out'], variants: variants(3, [undefined]) },
+      { ...product(4), tags: [], variants: variants(4, [undefined, true]) },
+    ] });
+    const e = engine(() => ({ status: 200, body }));
+    await e.get(1);
+    await e.settled();
+    const wire = fromBinary(ListingPageSchema, toBinary(ListingPageSchema, e.pages[0]));
+    expect(wire.items.map((i) => i.variants.map((v) => v.available))).toEqual([[true, undefined], [false, undefined], [undefined], [undefined, true]]);
+    expect(wire.items.map((i) => i.tags!.values)).toEqual([['Sold Out', 'out-of-stock'], ['In Stock', 'available'], ['Sold Out'], []]);
   });
 });
 
