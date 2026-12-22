@@ -76,7 +76,7 @@ describe('F2. a sweep page that fails in every sweep', () => {
     expect([a.ended, b.ended]).toMatchObject([{ end: 'incomplete', pages: 8 }, { end: 'incomplete', pages: 8 }]);
     expect(w.turn('solaris')?.failedAt).toEqual({ page: 9, sweeps: 2 });
     const c = await sweepOf(w, b.next);
-    expect(c.ended).toMatchObject({ end: 'end', pages: 98 });
+    expect(c.ended).toMatchObject({ end: 'end', pages: 98, startedAt: iso(T0 + b.next * HOUR_MS) });
     expect(c.pages.flat().filter((p) => p === 9)).toEqual([]);
     expect(Math.max(...c.pages.flat())).toBe(99);
     const d = await sweepOf(w, c.next);
@@ -150,15 +150,16 @@ describe('F2. a sweep page that fails in every sweep', () => {
 
   it('a skip waits for a sweep page left: a pass whose sweep pages were spent skips nothing', async () => {
     const spec = catalog(30);
-    const turn = { sweep: { next: 9, startedAt: iso(T0) }, failedAt: { page: 9, sweeps: 2 }, hour: { start: iso(T0), reads: 3, posts: 0 } };
-    const w = makeWorld({ solaris: spec }, { cfg: SOLARIS, ledgers: { solaris: ledgerOf('solaris', spec.items, turn) } });
+    const turn = { sweep: { next: 9, startedAt: iso(T0) }, failedAt: { page: 9, sweeps: 2 }, hour: { start: iso(T0), reads: 2, posts: 0 } };
+    const w = makeWorld({ solaris: spec }, { cfg: { ...SOLARIS, listTurn: { solaris: { fixed: 0, sweep: 2 } } }, ledgers: { solaris: ledgerOf('solaris', spec.items, turn) } });
     const p = await w.pass();
     expect(p.calls).toEqual([]);
     expect(p.store('solaris').listTurn!.skipped).toEqual([]);
     expect(w.turn('solaris')?.sweep).toMatchObject({ next: 9 });
+    expect(w.turn('solaris')?.failedAt).toEqual({ page: 9, sweeps: 2 });
     w.at(1);
     const q = await w.pass();
-    expect(q.pages('solaris')).toEqual([1, 10, 11]);
+    expect(q.pages('solaris')).toEqual([10, 11]);
     expect(q.store('solaris').listTurn!.skipped).toEqual([9]);
   });
 
@@ -285,6 +286,47 @@ describe('F3. a product whose post keeps failing', () => {
     expect(passes.slice(0, 24)).toEqual(Array(24).fill([1]));
     expect(passes.slice(24, 36)).toEqual([[1, 2, 3], [1, 4, 5], [1, 6, 7], [1, 8, 9], [1, 10, 11], [1], [1, 2, 3], [1, 4, 5], [1, 6, 7], [1, 8, 9], [1, 10], [1]]);
     expect(tries).toEqual([...Array.from({ length: 24 }, (_, i) => i), 29, 35]);
+  });
+
+  describe('on the fixed page 1, in a sweep under way', () => {
+    const top = spec.items[2];
+    const sweep = { next: 5, startedAt: iso(T0 - HOUR_MS) };
+    const seeded = (failing: unknown[], answer: number, more: { unknown?: string[]; cap?: number } = {}) => makeWorld({ solaris: spec }, {
+      cfg: { ...SOLARIS, ...(more.cap !== undefined ? { storeEnqueueCaps: { solaris: more.cap } } : {}) },
+      ledgers: { solaris: ledgerOf('solaris', spec.items.filter((i) => i !== top && !(more.unknown ?? []).includes(i)), { sweep, failing, hour: { start: iso(T0 - DAY_MS), reads: 0, posts: 0 } }) },
+      ingest: (u) => (u.endsWith(`/${top}`) ? { status: answer } : undefined),
+    });
+
+    it('one the post cap left untried is not marked: the next pass tries it', async () => {
+      const other = spec.items[3];
+      const w = seeded([{ id: top, fails: 30, sweep: iso(T0 - DAY_MS) }], 500, { unknown: [other], cap: 1 });
+      expect((await w.pass()).posts('solaris')).toEqual([other]);
+      expect(w.turn('solaris')?.failing).toEqual([{ id: top, fails: 30, sweep: iso(T0 - DAY_MS) }]);
+      w.at(1);
+      expect((await w.pass()).posts('solaris')).toEqual([top]);
+    });
+
+    it('the 24th failed pass marks it tried in this sweep, so the next pass reads on', async () => {
+      const w = seeded([{ id: top, fails: 23, sweep: iso(T0 - DAY_MS) }], 500);
+      const first = await w.pass();
+      expect([first.pages('solaris'), first.posts('solaris')]).toEqual([[1], [top]]);
+      expect(w.turn('solaris')?.failing).toEqual([{ id: top, fails: 24, sweep: sweep.startedAt }]);
+      w.at(1);
+      const next = await w.pass();
+      expect([next.pages('solaris'), next.posts('solaris')]).toEqual([[1, 5, 6], []]);
+      // Every product on the three pages is counted, the one not tried this pass too.
+      expect(next.store('solaris').discovered).toBe(30);
+    });
+
+    it('a remembered product the scraper refuses (4xx) is also tried once a sweep, and stays remembered', async () => {
+      const w = seeded([{ id: top, fails: 30, sweep: iso(T0 - DAY_MS) }], 422);
+      const first = await w.pass();
+      expect([first.pages('solaris'), first.posts('solaris')]).toEqual([[1, 5, 6], [top]]);
+      expect(first.store('solaris').recentNew).toBe(1);
+      expect(w.turn('solaris')?.failing).toEqual([{ id: top, fails: 30, sweep: sweep.startedAt }]);
+      w.at(1);
+      expect((await w.pass()).posts('solaris')).toEqual([]);
+    });
   });
 
   it('the list is bounded: the oldest id is dropped for a new one', async () => {

@@ -1571,7 +1571,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       // for the skipped one). Never a confirming page (it decides where the list ends), nor the last page there is.
       const skipping = turn.sweep;
       if (
-        phase === 'backfill' && skipping && page === skipping.next && skipping.end === undefined && page < LIST_CEILING_PAGE &&
+        phase === 'backfill' && skipping && skipping.end === undefined && page < LIST_CEILING_PAGE &&
         turn.failedAt?.page === page && turn.failedAt.sweeps >= SKIP_AFTER_SWEEPS
       ) {
         logger.warn('[CRAWLER] list turn: the sweep skips a page that ended the last sweeps incomplete; the next sweep asks it again', { siteId: st.siteId, page, sweeps: turn.failedAt.sweeps });
