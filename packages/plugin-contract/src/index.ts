@@ -869,6 +869,22 @@ export interface ExtractionRuleset {
    */
   extractSeedList?(body: string, listId: string): ListingPage | Promise<ListingPage>;
   /**
+   * OPTIONAL (0.18.0): read the per-product FACTS of one store list page (a `retrieval.byListing`
+   * page the store answered 2xx) into {@link ListingFacts}, which the engine sends to the spine as
+   * fc-ingest-contract `ListingPage` (`ReportListingPage`). Handed the body and the url asked.
+   *
+   * ALL OR NOTHING per page: when any product cannot be read whole (no id, no variants, no tags
+   * key, a repeated id), the answer is `unreadable` with no items, never the page minus that
+   * product: a page short by one product looks like the list's last page and would end a sweep.
+   * Every token is the store's own, byte-exact (see {@link ListingFactsVariant}). `itemId` follows
+   * the ruleset's RECORD rule, so it equals `extract(...).source.itemId` for the same product.
+   *
+   * The parser never reports a refusal: REFUSED comes from the store's status, which the engine
+   * holds. Rulesets that omit the hook send no list facts, and nothing else changes. Async-capable
+   * like `extractListing` — the engine always awaits the result.
+   */
+  extractListingFacts?(body: string, url: string): ListingFacts | Promise<ListingFacts>;
+  /**
    * OPTIONAL: name the images this extraction found, as store-agnostic {@link ImageRef}s.
    *
    * Handed the SAME `fields` the ruleset just produced (never the html — this hook does no parsing
@@ -963,6 +979,91 @@ export interface ListingPage {
   hasMore?: boolean;
   nextPage?: number;
 }
+
+/**
+ * What a list-facts parser can say about a page it was handed (0.18.0). `served`: the list was
+ * read whole. `unreadable`: the store answered 2xx but the body is not a list readable whole.
+ * There is deliberately no `refused`: that is the engine's call, from the store's status.
+ */
+export const LISTING_FACTS_OUTCOMES = ['served', 'unreadable'] as const;
+
+/** One of {@link LISTING_FACTS_OUTCOMES}. */
+export type ListingFactsOutcome = (typeof LISTING_FACTS_OUTCOMES)[number];
+
+/**
+ * One purchasable variant as the list showed it: fc-ingest-contract `ListingVariant`, field for
+ * field. Every amount is the list's RAW STRING TOKEN, byte-exact as the store wrote it ("12.99",
+ * "0.00", "12,800"): never parsed, rounded or rescaled, and a zero is sent as written. ABSENT
+ * means the list carried no value (no key, or null).
+ */
+export interface ListingFactsVariant {
+  /** The platform's variant id, as decimal digits. Required, unique within its item. */
+  variantId: string;
+  /** The variant's title as listed ("Brand New", "Pre Owned", "Default Title"). */
+  title?: string;
+  /** The price token. */
+  price?: string;
+  /** The "was" price token; absent when the list's compare-at is null. */
+  compareAt?: string;
+  /** The list's `available` flag: true = orders open (pre-orders included), never "in stock". */
+  available?: boolean;
+}
+
+/**
+ * One product as the list showed it: fc-ingest-contract `ListingItem`, field for field, except
+ * that `tags` is the bare array the proto wraps as `ListingTags { values }`.
+ */
+export interface ListingFactsItem {
+  /**
+   * The product's id under the ruleset's RECORD rule: EQUAL to `source.itemId` of the record read
+   * of the same product (a Shopify product number for some stores, the handle for others).
+   * Required, unique within the page.
+   */
+  itemId: string;
+  /** The platform's own product number (Shopify product id), as decimal digits, even when `itemId` is the handle. */
+  platformProductId?: string;
+  /** The product's handle (address slug) as listed. */
+  handle?: string;
+  /** Every tag as listed, case and spaces kept. Required: `[]` = the store lists none; a missing key makes the page unreadable. */
+  tags: string[];
+  /** When the store published the product, as the list's raw token (with the store's offset). */
+  publishedAt?: string;
+  /**
+   * Every variant the list showed, in its order. At least one, by type: a parser checks its array
+   * is non-empty before it builds the item (a product with none makes the page unreadable).
+   */
+  variants: [ListingFactsVariant, ...ListingFactsVariant[]];
+  /**
+   * The variant whose price, compare-at and availability are THE PRODUCT'S, picked by the
+   * ruleset's own record classifier (the new edition, never Pre Owned when a new one is listed).
+   * Must name one of `variants`; absent when the classifier picks none.
+   */
+  primaryVariantId?: string;
+}
+
+/** A list page read whole: every product on it, in the list's order (at most 250). */
+export interface ListingFactsServed {
+  outcome: 'served';
+  items: ListingFactsItem[];
+  /** ISO 4217 code ONLY when the list itself names one; never an assumed currency. */
+  currency?: string;
+}
+
+/** A 2xx body that is not a list readable whole. It carries no product, ever. */
+export interface ListingFactsUnreadable {
+  outcome: 'unreadable';
+  items: [];
+  /** Why, in words, for the engine's counters and logs. Never sent to the spine. */
+  reason?: string;
+}
+
+/**
+ * What `ExtractionRuleset.extractListingFacts` returns for one list page. The engine adds the
+ * page-level facts the body does not hold (site, url, page, page_limit, read_at, http_status,
+ * sweep_id, ruleset_version) and sends it as fc-ingest-contract `ListingPage`; see the package
+ * README for the field-by-field mapping.
+ */
+export type ListingFacts = ListingFactsServed | ListingFactsUnreadable;
 
 /**
  * A typed cross-store identity for RECORD-MODE lookup (POST /lookup) — the caller has a catalogued
