@@ -44,7 +44,7 @@ one store list page. The engine sends it to the spine as fc-ingest-contract
 | `items[].handle?` | `ListingItem.handle` | |
 | `items[].tags` | `ListingItem.tags` (`ListingTags.values`) | required; `[]` = no tags |
 | `items[].publishedAt?` | `ListingItem.published_at` | raw token |
-| `items[].variants` | `ListingItem.variants` | at least one, in list order |
+| `items[].variants` | `ListingItem.variants` | in list order; a non-empty tuple, so a parser checks length before it builds the item |
 | `items[].primaryVariantId?` | `ListingItem.primary_variant_id` | names one of `variants` |
 | `variants[].variantId` | `ListingVariant.variant_id` | decimal digits |
 | `variants[].title?` | `ListingVariant.title` | |

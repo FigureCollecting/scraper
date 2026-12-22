@@ -14,6 +14,9 @@ Additive: a ruleset that does not implement the new hook behaves exactly as befo
   (`ReportListingPage`). The README maps each field. A page is `served` (every product, in list
   order) or `unreadable` (no products, ever: a product that cannot be read whole makes the whole
   page unreadable). There is no `refused`: the engine decides that from the store's status.
+  `ListingFactsItem.variants` is a non-empty tuple (`[ListingFactsVariant, ...ListingFactsVariant[]]`),
+  because the spine refuses a product with none: a parser checks its array is non-empty before it
+  builds the item, and makes the page `unreadable` when it is empty.
 - The `ListingFacts`, `ListingFactsServed`, `ListingFactsUnreadable`, `ListingFactsItem`,
   `ListingFactsVariant` and `ListingFactsOutcome` exports, plus `LISTING_FACTS_OUTCOMES` (the
   outcomes as a runtime list; `ListingFactsOutcome` is derived from it).

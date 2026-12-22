@@ -36,6 +36,10 @@ const numericCompare: ListingFactsVariant = { variantId: '1', compareAt: 0 };
 const wordAvailable: ListingFactsVariant = { variantId: '1', available: 'true' };
 // @ts-expect-error — variantId is required
 const noVariantId: ListingFactsVariant = { price: '1.00' };
+// @ts-expect-error — the variant id is decimal digits as a string, never a JS number
+const numericVariantId: ListingFactsVariant = { variantId: 45123456789012 };
+// @ts-expect-error — the title is the list's text
+const numericTitle: ListingFactsVariant = { variantId: '1', title: 1 };
 
 // --- items: itemId, tags (present, possibly empty) and variants are required -----------------------
 const item: ListingFactsItem = {
@@ -57,6 +61,20 @@ const noVariants: ListingFactsItem = { itemId: 'x', tags: [] };
 const noItemId: ListingFactsItem = { tags: [], variants: [bare] };
 // @ts-expect-error — the product number is sent as decimal digits, never a JS number
 const numericPpid: ListingFactsItem = { itemId: 'x', platformProductId: 8123456789012, tags: [], variants: [bare] };
+// @ts-expect-error — at least one variant: the spine refuses a product with none
+const emptyVariants: ListingFactsItem = { itemId: 'x', tags: [], variants: [] };
+// @ts-expect-error — itemId is a string token, never a JS number
+const numericItemId: ListingFactsItem = { itemId: 8123456789012, tags: [], variants: [bare] };
+// @ts-expect-error — the handle is the list's slug text
+const numericHandle: ListingFactsItem = { itemId: 'x', handle: 1, tags: [], variants: [bare] };
+// A parser builds variants non-empty: a plain array must be checked first, never cast.
+function variantsOf(vs: ListingFactsVariant[]): ListingFactsItem['variants'] | undefined {
+  // @ts-expect-error — a plain array may be empty, so it is not the non-empty type
+  const unchecked: ListingFactsItem['variants'] = vs;
+  void unchecked;
+  const [first, ...rest] = vs;
+  return first === undefined ? undefined : [first, ...rest];
+}
 
 // --- the page: SERVED carries every product, UNREADABLE carries none -------------------------------
 const served: ListingFactsServed = { outcome: 'served', items: [item, minimalItem] };
@@ -73,6 +91,10 @@ const refusedByParser: ListingFacts = { outcome: 'refused', items: [] };
 const servedNoItems: ListingFacts = { outcome: 'served' };
 // @ts-expect-error — the outcome is required
 const noOutcome: ListingFacts = { items: [] };
+// @ts-expect-error — the reason is words, never a code number
+const numericReason: ListingFacts = { outcome: 'unreadable', items: [], reason: 3 };
+// @ts-expect-error — the currency is the list's ISO 4217 text
+const numericCurrency: ListingFacts = { outcome: 'served', items: [], currency: 840 };
 
 // The runtime list of outcomes and the type agree.
 const outcomes: readonly ListingFactsOutcome[] = LISTING_FACTS_OUTCOMES;
@@ -134,5 +156,6 @@ async function callIt(r: ExtractionRuleset): Promise<ListingFacts | undefined> {
 }
 
 void [numericPrice, numericCompare, wordAvailable, noVariantId, noTags, noVariants, noItemId, numericPpid];
+void [numericVariantId, numericTitle, emptyVariants, numericItemId, numericHandle, variantsOf, numericReason, numericCurrency];
 void [servedEmpty, servedWithCurrency, unreadable, unreadableBare, unreadableWithItems, refusedByParser, servedNoItems, noOutcome];
 void [outcomes, firstOutcome, listedIsHeld, heldIsListed, itemCount, syncFacts, asyncFacts, wrongReturn, callIt];

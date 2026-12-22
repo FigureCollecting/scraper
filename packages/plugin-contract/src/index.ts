@@ -1028,8 +1028,11 @@ export interface ListingFactsItem {
   tags: string[];
   /** When the store published the product, as the list's raw token (with the store's offset). */
   publishedAt?: string;
-  /** Every variant the list showed, in its order. At least one: none makes the page unreadable. */
-  variants: ListingFactsVariant[];
+  /**
+   * Every variant the list showed, in its order. At least one, by type: a parser checks its array
+   * is non-empty before it builds the item (a product with none makes the page unreadable).
+   */
+  variants: [ListingFactsVariant, ...ListingFactsVariant[]];
   /**
    * The variant whose price, compare-at and availability are THE PRODUCT'S, picked by the
    * ruleset's own record classifier (the new edition, never Pre Owned when a new one is listed).
