@@ -77,7 +77,8 @@ export interface LedgerListTurn {
    * that ends before it leaves it. At SKIP_AFTER_SWEEPS the next sweep skips that page once, so no number of such
    * pages can hide the pages after them for good.
    */
-  failedPages?: Array<{ page: number; sweeps: number }>;  /**
+  failedPages?: Array<{ page: number; sweeps: number }>;
+  /**
    * Products whose post failed (a 5xx or no answer), oldest first, at most MAX_FAILING_IDS: `fails` = passes it
    * failed in, `sweep` = the `startedAt` of the sweep it was last tried in. From MAX_PAGE_STAY fails it no longer
    * holds its page: it is tried once a sweep, after the page's other new products. A success forgets it.
