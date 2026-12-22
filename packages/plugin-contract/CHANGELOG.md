@@ -4,6 +4,20 @@ All notable changes to `@figurecollecting/scraper-plugin-contract` will be docum
 file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); this
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-22
+
+Additive: a ruleset that does not implement the new hook behaves exactly as before.
+
+### Added
+- `ExtractionRuleset.extractListingFacts?(body, url)`, returning `ListingFacts`: the per-product
+  facts of one store list page, shaped field for field on fc-ingest-contract 0.14.0 `ListingPage`
+  (`ReportListingPage`). The README maps each field. A page is `served` (every product, in list
+  order) or `unreadable` (no products, ever: a product that cannot be read whole makes the whole
+  page unreadable). There is no `refused`: the engine decides that from the store's status.
+- The `ListingFacts`, `ListingFactsServed`, `ListingFactsUnreadable`, `ListingFactsItem`,
+  `ListingFactsVariant` and `ListingFactsOutcome` exports, plus `LISTING_FACTS_OUTCOMES` (the
+  outcomes as a runtime list; `ListingFactsOutcome` is derived from it).
+
 ## [0.17.0] - 2026-10-02
 
 Additive: every addition is optional, and a plugin that calls them on an older engine (with `?.`)
