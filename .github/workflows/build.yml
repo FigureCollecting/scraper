@@ -122,6 +122,21 @@ jobs:
       - name: Build application
         run: npm run build
 
+      # Jest transforms parse5 8 to CommonJS, so the unit tests never load it the way the trial reader CLI does in
+      # production (native ESM). This loads the built module natively and reads a store page carrying two lone low
+      # surrogates (GHSA-wp8c-jm64-5g84: parse5 < 8.1.1 throws on them).
+      - name: Smoke the trial reader's native ESM load of cheerio and parse5
+        run: |
+          node --input-type=module -e '
+            const { holdsProduct } = await import("./dist/trial/trialReport.js");
+            const url = "https://shop.example/products/figure";
+            const page = "<html><head><link rel=\"canonical\" href=\"" + url + "\"><script type=\"application/ld+json\">{\"@type\":\"Product\",\"name\":\"Figure\"}</script></head>"
+              + "<body><h1>Figure \uDC00\uDC00</h1></body></html>";
+            const held = holdsProduct("solaris", url, page);
+            console.log("holdsProduct on a lone-surrogate page:", held);
+            if (held !== true) process.exit(1);
+          '
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
