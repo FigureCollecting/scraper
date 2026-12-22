@@ -397,23 +397,25 @@ describe('U2-1 and U2-2: the floor, for every caller', () => {
 });
 
 describe('U2-3: the cap', () => {
+  // Its own rig (ownRun) and 5 minutes: 17 s alone, several times that under a full suite.
   it('never more than 900 MFC sends in any sliding 60 minutes, all callers, across a clock-hour boundary', async () => {
-    live = paceRig({ startAt: T0 + 30 * MIN, latencyMs: 300 });
-    for (let i = 1; i <= 3500; i++) live.rig.enqueue(itemUrl(i));
+    const run = ownRun();
+    const p = run.rig({ startAt: T0 + 30 * MIN, latencyMs: 300 });
+    for (let i = 1; i <= 3500; i++) p.rig.enqueue(itemUrl(i));
     for (let s = 0; s < 150 * 60; s += 2) {
-      if (s % 600 === 8) void live.catalog.catalog('mfc', 1 + s).catch(() => undefined);
-      if (s % 300 === 34) void live.image(`https://${MFC}/?image=${s}`).catch(() => undefined);
-      await advance(2000, 1000);
+      if (s % 600 === 8) void p.catalog.catalog('mfc', 1 + s).catch(() => undefined);
+      if (s % 300 === 34) void p.image(`https://${MFC}/?image=${s}`).catch(() => undefined);
+      await run.advance(2000, 1000);
     }
-    const times = live.rig.sendsTo(MFC).map(s => s.at);
+    const times = p.rig.sendsTo(MFC).map(s => s.at);
     const most = maxInWindow(times, HOUR);
-    const callers = live.rig.sendsTo(MFC).filter(s => !isFigurePage(s.url)).length;
+    const callers = p.rig.sendsTo(MFC).filter(s => !isFigurePage(s.url)).length;
     report('MFC sends in 150 min, most in any 60 min, non-figure sends among them', [times.length, most, callers]);
     expect(most).toBe(900); // the cap bound (1200 an hour at a 3000 ms gap with no jitter)
     expect(callers).toBeGreaterThan(10);
-    const view = live.rig.clock.view(Date.now()).hosts.find(h => h.host === MFC);
+    const view = p.rig.clock.view(Date.now()).hosts.find(h => h.host === MFC);
     expect(view?.pace?.capUsed60m).toBeLessThanOrEqual(900);
-  });
+  }, 300_000);
 
   it('counts every caller and waits for the 900th-last send to be 60 minutes old (the clock, directly)', () => {
     const clock = new HostClock(parseHostClockScope(MFC), MFC);
@@ -768,26 +770,26 @@ describe('R1 rulings: the hold, the boot hold, fail closed, S1, S2, S4, X02', ()
     expect(Math.min(...after)).toBeGreaterThanOrEqual(6000);
   });
 
+  // Its own rigs (ownRun) and 5 minutes: 21 s alone, several times that under a full suite.
   it('B2 BOOT: the start counts as a refusal: 60 minutes at 6000, and no sliding 60 minutes over 900 across a restart', async () => {
+    const run = ownRun();
     const dir = tempDir();
-    live = paceRig({ dir, latencyMs: 300, bootHoldMs: undefined as any });
-    expect(live.pace.view(MFC, Date.now(), 0)?.heldMs).toBe(PACE.holdMs);
-    for (let i = 1; i <= 3000; i++) live.rig.enqueue(itemUrl(i));
-    await advance(75 * MIN, 2000);
-    const first = live.rig.sendsTo(MFC);
+    const before = run.rig({ dir, latencyMs: 300, bootHoldMs: undefined as any });
+    expect(before.pace.view(MFC, Date.now(), 0)?.heldMs).toBe(PACE.holdMs);
+    for (let i = 1; i <= 3000; i++) before.rig.enqueue(itemUrl(i));
+    await run.advance(75 * MIN, 2000);
+    const first = before.rig.sendsTo(MFC);
     const bootGaps = figureGaps(first.filter(s => s.at < 60 * MIN));
     report('boot hold: min figure gap in the first hour, after', [Math.min(...bootGaps), Math.min(...figureGaps(first.filter(s => s.at > 62 * MIN)))]);
     expect(Math.min(...bootGaps)).toBeGreaterThanOrEqual(6000);
-    stopRig(live);
-    live.store.close();
-    stores.splice(stores.indexOf(live.store), 1);
-    live = paceRig({ dir, latencyMs: 300, startAt: T0 + 75 * MIN, bootHoldMs: undefined as any });
-    for (let i = 5001; i <= 8000; i++) live.rig.enqueue(itemUrl(i));
-    await advance(30 * MIN, 2000);
-    const all = [...first, ...live.rig.sendsTo(MFC)].map(s => s.at).sort((a, b) => a - b);
+    run.stop(before);
+    const after = run.rig({ dir, latencyMs: 300, startAt: T0 + 75 * MIN, bootHoldMs: undefined as any });
+    for (let i = 5001; i <= 8000; i++) after.rig.enqueue(itemUrl(i));
+    await run.advance(30 * MIN, 2000);
+    const all = [...first, ...after.rig.sendsTo(MFC)].map(s => s.at).sort((a, b) => a - b);
     report('restart: most in any 60 min across it', maxInWindow(all, HOUR));
     expect(maxInWindow(all, HOUR)).toBeLessThanOrEqual(900);
-  });
+  }, 300_000);
 
   it('B3 FAIL CLOSED: a far-future, negative, text or NaN latch time latches and never throws; a start that throws inside still latches', () => {
     process.env.CATALOG_STORE_TIMEOUT_MS = '60000';
@@ -1020,6 +1022,19 @@ describe('R2 (L1): the latch has no arm; only an exact operator token releases i
     await advance(5 * MIN, 2000);
     expect(rig.rig.sendsTo(MFC)).toHaveLength(sent);
     expect(() => run.rig({ dir: tempDir() })).toThrow(/outlived its test/);
+  });
+
+  // These two run in this order (Jest runs a file's tests in order); the second checks what the first left behind.
+  let leftBehind: OwnRun | undefined;
+  it('N1 harness, cleanup 1 of 2: a test ends with its run still alive, as a timed-out test does', () => {
+    leftBehind = ownRun();
+    leftBehind.rig({ dir: tempDir(), latencyMs: 300 }).rig.enqueue(itemUrl(1));
+  });
+
+  it('N1 harness, cleanup 2 of 2: the cleanup after each test ended that run', async () => {
+    expect(leftBehind).toBeDefined();
+    expect(() => leftBehind!.rig({ dir: tempDir() })).toThrow(/outlived its test/);
+    await expect(leftBehind!.advance(2000, 1000)).rejects.toThrow(/outlived its test/);
   });
 });
 

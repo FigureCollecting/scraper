@@ -91,7 +91,7 @@ import type { TraceItem } from '../telemetry.js';
 import type { CrawlerConfig, CrawlerMode } from './config.js';
 import type { Ledger, LedgerEntry, LedgerGapBand, LedgerGapOrigin, LedgerRange, LedgerRefusedPage, LedgerStore, LedgerVia } from './ledger.js';
 import { isSafeRotatingName } from '../utils/rotatingName.js';
-import { LIST_CEILING_PAGE, MAX_FAILING_IDS, MAX_PAGE_FAILS, MAX_PAGE_STAY, SKIP_AFTER_SWEEPS, readListTurn, recordHoldOf, rollHour, type ChallengeHistoryReader, type ListTurnPlan, type ListTurnSummary, type RecordHold } from './listTurn.js';
+import { LIST_CEILING_PAGE, MAX_FAILED_PAGES, MAX_FAILING_IDS, MAX_PAGE_FAILS, MAX_PAGE_STAY, SKIP_AFTER_SWEEPS, readListTurn, recordHoldOf, rollHour, type ChallengeHistoryReader, type ListTurnPlan, type ListTurnSummary, type RecordHold } from './listTurn.js';
 import {
   createFileListsStateStore,
   setListsGroup,
@@ -1533,12 +1533,20 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       return ownFresh - accepted - rejected;
     };
 
-    /** `failedPage`: the sweep ended incomplete because this page kept failing (F2 counts the sweeps in a row). */
-    const endSweep = (startedAt: string, pages: number, end: 'end' | 'ceiling' | 'incomplete', failedPage?: number): void => {
+    /**
+     * Ends the sweep `from`. A sweep that skipped a page did not read every page: it ends `incomplete`, naming them.
+     * `failedPage`: it ended because this page kept failing. F2 counts that page's sweeps in a row, clears the counts
+     * of the pages before it (this sweep passed them) and keeps those after it; any other end clears them all.
+     */
+    const endSweep = (from: { startedAt: string; skipped?: number[] }, pages: number, end: 'end' | 'ceiling' | 'incomplete', failedPage?: number): void => {
       delete turn.sweep;
-      if (failedPage === undefined) delete turn.failedAt;
-      else turn.failedAt = { page: failedPage, sweeps: turn.failedAt?.page === failedPage ? turn.failedAt.sweeps + 1 : 1 };
-      turn.last = summary.sweepEnded = { startedAt, endedAt: iso(), pages, end };
+      if (failedPage === undefined) delete turn.failedPages;
+      else {
+        const sweeps = (turn.failedPages?.find((f) => f.page === failedPage)?.sweeps ?? 0) + 1;
+        turn.failedPages = [...(turn.failedPages ?? []).filter((f) => f.page > failedPage), { page: failedPage, sweeps }].slice(-MAX_FAILED_PAGES);
+      }
+      const skipped = from.skipped ?? [];
+      turn.last = summary.sweepEnded = { startedAt: from.startedAt, endedAt: iso(), pages, end: skipped.length > 0 ? 'incomplete' : end, ...(skipped.length > 0 ? { skipped } : {}) };
       logger.info('[CRAWLER] list turn: sweep ended', { siteId: st.siteId, ...turn.last });
     };
 
@@ -1547,13 +1555,14 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
      * (not empty) page at the page where the last sweep ended, confirmed, needs no second sighting.
      */
     const advance = (sweep: NonNullable<typeof turn.sweep>, page: number, goesOn: boolean, short: boolean): void => {
-      const { startedAt } = sweep;
+      const { startedAt, skipped } = sweep;
+      const carry = skipped ? { skipped } : {};
       const endedHereBefore = short && turn.last?.end === 'end' && turn.last.pages === page;
-      if (goesOn && page >= LIST_CEILING_PAGE) endSweep(startedAt, page, 'ceiling');
-      else if (goesOn) turn.sweep = { next: page + 1, startedAt };
-      else if (sweep.end !== undefined) endSweep(startedAt, sweep.end, 'end');
-      else if (page >= LIST_CEILING_PAGE || endedHereBefore) endSweep(startedAt, page, 'end');
-      else turn.sweep = { next: page + 1, startedAt, end: page };
+      if (goesOn && page >= LIST_CEILING_PAGE) endSweep(sweep, page, 'ceiling');
+      else if (goesOn) turn.sweep = { next: page + 1, startedAt, ...carry };
+      else if (sweep.end !== undefined) endSweep(sweep, sweep.end, 'end');
+      else if (page >= LIST_CEILING_PAGE || endedHereBefore) endSweep(sweep, page, 'end');
+      else turn.sweep = { next: page + 1, startedAt, end: page, ...carry };
     };
     /** The sweep stays on its page this pass: no further sweep page is read. */
     let halted = false;
@@ -1567,18 +1576,26 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
         await persist(st);
         return undefined;
       }
-      // F2: the last sweeps ended incomplete at this page, so this sweep reads the page after it instead (no request
-      // for the skipped one). Never a confirming page (it decides where the list ends), nor the last page there is.
+      // F2: the last sweeps ended incomplete at this page, so this sweep reads the next page it may instead (no
+      // request for a skipped one). Never a confirming page (it decides where the list ends), nor the last page there is.
       const skipping = turn.sweep;
-      if (
-        phase === 'backfill' && skipping && skipping.end === undefined && page < LIST_CEILING_PAGE &&
-        turn.failedAt?.page === page && turn.failedAt.sweeps >= SKIP_AFTER_SWEEPS
-      ) {
-        logger.warn('[CRAWLER] list turn: the sweep skips a page that ended the last sweeps incomplete; the next sweep asks it again', { siteId: st.siteId, page, sweeps: turn.failedAt.sweeps });
-        summary.skipped.push(page);
-        delete turn.failedAt;
-        page += 1;
-        turn.sweep = { next: page, startedAt: skipping.startedAt };
+      if (phase === 'backfill' && skipping && skipping.end === undefined) {
+        const passed: number[] = [];
+        const due = (): { page: number; sweeps: number } | undefined => {
+          const f = turn.failedPages?.find((e) => e.page === page);
+          return f && f.sweeps >= SKIP_AFTER_SWEEPS && page < LIST_CEILING_PAGE ? f : undefined;
+        };
+        for (let f = due(); f; f = due()) {
+          logger.warn('[CRAWLER] list turn: the sweep skips a page that ended the last sweeps incomplete; the next sweep asks it again', { siteId: st.siteId, page, sweeps: f.sweeps });
+          summary.skipped.push(page);
+          passed.push(page);
+          turn.failedPages = turn.failedPages!.filter((e) => e !== f);
+          page += 1;
+        }
+        if (passed.length > 0) {
+          if (turn.failedPages!.length === 0) delete turn.failedPages;
+          turn.sweep = { next: page, startedAt: skipping.startedAt, skipped: [...(skipping.skipped ?? []), ...passed] };
+        }
       }
       turn.hour.reads++;
       const askedAt = iso();
@@ -1590,7 +1607,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
           const fails = (failing.fails ?? 0) + 1;
           if (fails >= MAX_PAGE_FAILS) {
             logger.warn('[CRAWLER] list turn: a sweep page failed 3 times in a row, so the sweep ends incomplete; it is asked again when the next sweep reaches it', { siteId: st.siteId, page });
-            endSweep(failing.startedAt, page - 1, 'incomplete', page);
+            endSweep(failing, page - 1, 'incomplete', page);
           } else turn.sweep = { ...failing, fails };
           await persist(st);
         }
@@ -1600,7 +1617,7 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       if (out.pageCap) {
         if (page === 1) refuseRecentPageCap(st, page);
         else if (page === sweep.next) {
-          endSweep(sweep.startedAt, page - 1, 'ceiling');
+          endSweep(sweep, page - 1, 'ceiling');
           await persist(st);
         }
         return undefined;
