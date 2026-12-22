@@ -35,6 +35,7 @@ import type { ListingPage, RetrievalCapability, RotatingSeedList, SearchFetch, S
 import type { FetchBodyOutcome } from '../services/engineServices/capturingFetch.js';
 import { declaredLastPage, getMaxPagesGuard, type MaxPagesGuard } from '../services/maxPagesGuard.js';
 import { getListKeep, type ListKeep } from '../services/listKeep.js';
+import { getListingReport, type ListAnswer, type ListingReport, type ListSweep } from '../services/listingReport.js';
 import { sendOnHostClock, type ClockedSendResult } from '../services/hostClockSend.js';
 import { getHostClock, type HostClockCaller } from '../services/hostClock.js';
 import { trackAnswer } from '../services/answerCount.js';
@@ -55,6 +56,8 @@ export type CatalogServices = LookupServices & {
   maxPagesGuard?: MaxPagesGuard;
   /** Keeps served list pages (SCRAPE_CATALOG_KEEP_LISTS). Optional — defaults to the process instance, absent when off. */
   listKeep?: ListKeep;
+  /** Reports list pages to the spine (SCRAPE_CATALOG_REPORT_LISTS). Optional — defaults to the process instance, absent when off. */
+  listingReport?: ListingReport;
 };
 
 /** A listed item as /catalog returns it: the contract's listing item plus the engine-derived `collectUrl`. */
@@ -86,6 +89,8 @@ export interface CatalogAsk {
   known?: boolean;
   /** The crawl phase that asks. The failure row's target carries it, as the crawler's own rows do. */
   axis?: 'recent' | 'backfill';
+  /** The crawler's sweep this read belongs to (routes/catalog.ts `x-list-sweep`), for the list report only. */
+  sweep?: ListSweep | 'bad';
 }
 
 /**
@@ -322,6 +327,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
   const cfStore = services.cfCookieStore ?? getCfCookieStore();
   const pagesGuard = services.maxPagesGuard ?? getMaxPagesGuard();
   const listKeep = services.listKeep ?? getListKeep();
+  const listingReport = services.listingReport ?? getListingReport();
 
   /**
    * THE HOST CLOCK (QB-U30b): every listing, seed and rotating fetch reserves the host's next slot on
@@ -602,12 +608,27 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         const gate = gateOutcomeOf(answer);
         const body = gate.body;
         /**
+         * LIST-REPORT (listingReport.ts): the store answered this page, so the spine is told what it said. Only
+         * here, past the fetch: the guard, a cooldown, a timeout and a transport error never reach this line.
+         * `offer` returns at once and never throws.
+         */
+        const reportList = (outcome: ListAnswer['outcome'], served?: string): void => {
+          listingReport?.offer({
+            siteId, page: pageNo, url, status: gate.status, outcome, ruleset,
+            ...(typeof answer !== 'string' && answer.finalUrl !== undefined ? { finalUrl: answer.finalUrl } : {}),
+            ...(served !== undefined ? { body: served } : {}),
+            ...(ask.sweep !== undefined ? { sweep: ask.sweep } : {}),
+          });
+        };
+        /**
          * The store answered, and not with a list page: one failure row naming who refused (refusalFacts; the
          * answer's own text never reaches it), and `failed`, so no caller reads the page as "nothing new" or as
          * the end. Written here because only the engine saw the answer. The target is the crawler's own for the
          * same list, so a refusal, its repeats and the cooldown after it are one row.
+         * `list`: what the list report says of it (`none` = already said, at the served seam below).
          */
-        const refused = (reason: string, reasonClass: FetchReasonClass): CatalogResult => {
+        const refused = (reason: string, reasonClass: FetchReasonClass, list: 'refused' | 'unreadable' | 'none' = 'refused'): CatalogResult => {
+          if (list !== 'none') reportList(list);
           const facts = formatRefusal(refusalFactsOf({ ...(typeof answer === 'string' ? {} : answer), html: body }));
           // eslint-disable-next-line no-console
           console.warn(`[catalog] ${sanitizeForLog(siteId)} page ${pageNo} failed: ${reason} (${facts})`);
@@ -667,11 +688,18 @@ export function assembleCatalog(services: CatalogServices): Catalog {
               pastStorefrontCap(url, pageNo) ??
               ((lastPage === undefined || pageNo > lastPage) &&
                 (await Promise.resolve().then(() => ruleset.extractListing!(body, url)).then(() => true, () => false)));
-            if (atCap) return { status: 'ok', siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0, pageCap: true };
+            if (atCap) {
+              reportList('refused');
+              return { status: 'ok', siteId, page: pageNo, url, items: [], collectUrls: [], hasMore: false, count: 0, pageCap: true };
+            }
           }
           return refused(`store answered ${upstream}`, listingReasonClass(upstream));
         }
-        if (isNotTheJsonAskedFor(url, body)) return refused('listing body is not JSON', 'parse');
+        if (isNotTheJsonAskedFor(url, body)) return refused('listing body is not JSON', 'parse', 'unreadable');
+        // A clean 2xx is a list page for the report; anything else that got here (a 2xx with an empty body, or a
+        // status-blind body, which the report counts and does not send) is not one it can read.
+        if (verdict === 'clean') reportList('served', body);
+        else reportList('unreadable');
         // `clean` = a 2xx the lane saw, with a body, that is no check. Nothing below depends on this call.
         if (verdict === 'clean' && upstream !== undefined) {
           listKeep?.offer({
@@ -690,7 +718,7 @@ export function assembleCatalog(services: CatalogServices): Catalog {
         const items = Array.isArray(raw.items)
           ? raw.items.map(normalizeItem).filter((it): it is ListingPage['items'][number] => it !== undefined)
           : [];
-        if (firstPage && items.length === 0 && ask.known === true) return refused('listing empty for a store with known items', 'parse');
+        if (firstPage && items.length === 0 && ask.known === true) return refused('listing empty for a store with known items', 'parse', 'none');
         const hasMore = typeof raw.hasMore === 'boolean' ? raw.hasMore : items.length > 0;
         const nextPage = Number.isInteger(raw.nextPage) && (raw.nextPage as number) > pageNo
           ? (raw.nextPage as number)
