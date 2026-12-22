@@ -28,11 +28,15 @@ import {
 import type { ListingSendOutcome } from '../../services/listingReporter';
 import { CHECKS } from '../helpers/browserCheckPages';
 import { SHOP_HOST as HOST, listBody, listUrl, naiveFacts, product, strictFacts } from '../helpers/listingFactsRuleset';
+import { listingPageFaults } from '../helpers/listingPageContract';
 
 const T0 = Date.parse('2026-12-22T11:00:00.000Z');
 const SWEEP = '2026-12-22T10:30:00.123Z';
 
 type Answer = { status?: number; body: string; finalUrl?: string } | string;
+
+/** Contract faults of every page any test sent (listingPageContract.ts); checked empty after each test. */
+let contractFaults: string[] = [];
 
 /** The spine: records every page; `hang` never answers; `script` answers per call. */
 function spine(o: { hang?: boolean; disabled?: boolean; result?: ListingSendOutcome['result'] } = {}) {
@@ -42,6 +46,7 @@ function spine(o: { hang?: boolean; disabled?: boolean; result?: ListingSendOutc
     get disabled() { return disabled; },
     send: async (page) => {
       pages.push(page);
+      contractFaults.push(...listingPageFaults(page));
       if (o.hang) return new Promise(() => undefined);
       if (o.result === 'disabled') { disabled = true; return { result: 'disabled', tries: 1 }; }
       if (o.result === 'lost' || o.result === 'invalid') return { result: o.result, tries: o.result === 'lost' ? 8 : 1 };
@@ -103,12 +108,34 @@ const sweepHeaders = (start = false) => ({ 'x-list-axis': 'backfill', 'x-list-sw
 
 beforeEach(() => {
   logs = [];
+  contractFaults = [];
   setListingReport(null);
   delete process.env[LIST_REPORT_ENV];
   delete process.env.SCRAPE_HOST_PAUSE;
   for (const level of ['log', 'warn', 'error', 'info'] as const) jest.spyOn(console, level).mockImplementation((m: unknown) => { logs.push(String(m)); });
 });
-afterEach(() => { jest.restoreAllMocks(); setListingReport(null); delete process.env[LIST_REPORT_ENV]; });
+afterEach(() => {
+  jest.restoreAllMocks();
+  setListingReport(null);
+  delete process.env[LIST_REPORT_ENV];
+  // Every page any test handed the spine is one the contract accepts.
+  expect(contractFaults).toEqual([]);
+});
+
+describe('the contract mirror itself', () => {
+  it('names each structural fault of the 0.14.0 contract', () => {
+    const ok = create(ListingPageSchema, { site: 's', url: 'u', page: 1, pageLimit: 1, readAt: SWEEP, outcome: ListingPageOutcome.SERVED, httpStatus: 200, items: [{ itemId: 'a', tags: {}, variants: [{ variantId: '1' }] }] });
+    expect(listingPageFaults(ok)).toEqual([]);
+    const bad = create(ListingPageSchema, {
+      site: '', url: '', page: 0, pageLimit: 0, readAt: 'nope', outcome: ListingPageOutcome.UNSPECIFIED, httpStatus: 0, sweepId: 'x'.repeat(129),
+      items: [{ itemId: '', variants: [] }, { itemId: '', tags: {}, variants: [{ variantId: '' }, { variantId: '' }], primaryVariantId: '9' }],
+    });
+    // 10 page faults; item 1: empty id, absent tags, no variants; item 2: repeated id, empty and repeated variant id, primary.
+    expect(listingPageFaults(bad)).toHaveLength(17);
+    expect(listingPageFaults(create(ListingPageSchema, { ...ok, outcome: ListingPageOutcome.REFUSED, httpStatus: 403 }))).toEqual(['items on a page that was not served']);
+    expect(listingPageFaults(create(ListingPageSchema, { ...ok, httpStatus: 302 }))).toEqual(['SERVED without a 2xx']);
+  });
+});
 
 describe('L2: a served page is one call with every page fact', () => {
   it('site, the url asked, page, page_limit from the url, read_at once, SERVED, the status, ruleset version, items in list order, no currency', async () => {
