@@ -26,8 +26,9 @@ module.exports = {
   // decode-uri-component 0.5.1 is ESM-only (package.json override); the patched query-string
   // requires its .default, so jest must transform it too. css-what 8 is ESM-only and
   // cheerio-select require()s it (Node loads it natively; Jest's CommonJS runtime does not).
+  // parse5 8 (package.json override, GHSA-wp8c-jm64-5g84) and its entities 9 are ESM-only the same way.
   transformIgnorePatterns: [
-    '/node_modules/(?!(css-what|decode-uri-component|msw|@mswjs|@open-draft|@bundled-es-modules|until-async|rettime|strict-event-emitter|headers-polyfill|outvariant|is-node-process|tough-cookie|graphql)/)'
+    '/node_modules/(?!(css-what|parse5|entities|decode-uri-component|msw|@mswjs|@open-draft|@bundled-es-modules|until-async|rettime|strict-event-emitter|headers-polyfill|outvariant|is-node-process|tough-cookie|graphql)/)'
   ],
   collectCoverageFrom: [
     'src/**/*.ts',
