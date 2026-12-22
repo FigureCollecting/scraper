@@ -27,6 +27,8 @@ export interface EngineCall {
   page?: number;
   /** `GET /catalog?...` (scraper base stripped) or `POST <collectUrl>`. */
   line: string;
+  /** The request headers of a GET, as the crawler handed them to fetch (never read off the url). */
+  headers?: Record<string, string>;
 }
 
 export interface EngineReply {
@@ -92,7 +94,7 @@ export const makePagedEngine = (
     const u = new URL(url);
     const store = u.searchParams.get('store') ?? '';
     const page = Number(u.searchParams.get('page'));
-    calls.push({ method, store, page, line: `GET ${u.pathname}${u.search}` });
+    calls.push({ method, store, page, line: `GET ${u.pathname}${u.search}`, headers: { ...(init?.headers ?? {}) } });
     const r = opts.reply?.(store, page) ?? listing(store, page);
     return resp(r.status, r.body ?? {});
   };

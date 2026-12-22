@@ -687,7 +687,7 @@ describe('7. a denied store', () => {
 });
 
 describe('8. only the known request shapes', () => {
-  it('sends the crawler\'s own list, record and health calls and no new header', async () => {
+  it('sends the crawler\'s own list, record and health calls, with no header but the sweep\'s (U6)', async () => {
     const seen: { url: string; init: unknown }[] = [];
     const store = createMemoryLedgerStore();
     const w = makeWorld({ sentai: catalog(1, 10, 1) });
@@ -699,7 +699,7 @@ describe('8. only the known request shapes', () => {
     };
     await runCrawlerPass(listTurnConfig(), { fetch: fetch as never, ledgerStore: store, now: () => T0, readChallengeHistory: createHealthChallengeReader('http://scraper.test', fetch as never, 50) });
     expect(seen).toEqual([
-      { url: 'http://scraper.test/catalog?store=sentai&page=1', init: { method: 'GET', headers: { 'x-list-axis': 'backfill' } } },
+      { url: 'http://scraper.test/catalog?store=sentai&page=1', init: { method: 'GET', headers: { 'x-list-axis': 'backfill', 'x-list-sweep': iso(T0), 'x-list-sweep-start': '1' } } },
       { url: 'http://scraper.test/health/detailed', init: { method: 'GET', headers: undefined } },
       { url: 'http://scraper.test/ingest/scrape', init: { method: 'POST', headers: { 'Content-Type': 'application/json' } } },
     ]);
