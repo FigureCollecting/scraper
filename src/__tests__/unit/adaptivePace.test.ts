@@ -133,11 +133,59 @@ function maxInWindow(times: readonly number[], width: number): number {
   return best;
 }
 
+/**
+ * A test that owns its rigs (N1: two rigs, 24-61 s of real time each). Jest does not stop a test body that ran
+ * past its timeout: on the shared `live` and the shared fake clock it would go on into the next test. A run's rigs
+ * are its own, and once its test is over (afterEach) every step of the old body throws before it creates a rig or
+ * moves the clock, so at most the one step under way when the test ended still runs.
+ */
+interface OwnRun {
+  rig: (o: PaceRigOptions) => PaceRig;
+  /** Stops a rig and closes its store, so a new rig can open the same directory. */
+  stop: (p: PaceRig) => void;
+  advance: (ms: number, stepMs: number) => Promise<void>;
+}
+const runs: Array<{ alive: boolean; rigs: PaceRig[] }> = [];
+function ownRun(): OwnRun {
+  const run = { alive: true, rigs: [] as PaceRig[] };
+  runs.push(run);
+  const check = (): void => {
+    if (!run.alive) throw new Error('this run outlived its test (it timed out): stopped before touching the next test');
+  };
+  return {
+    rig: o => {
+      check();
+      const p = paceRig(o);
+      run.rigs.push(p);
+      return p;
+    },
+    stop: p => {
+      stopRig(p);
+      p.store.close();
+      const at = stores.indexOf(p.store);
+      if (at >= 0) stores.splice(at, 1);
+    },
+    advance: async (ms, stepMs) => {
+      for (let left = ms; left > 0; left -= stepMs) {
+        check();
+        await jest.advanceTimersByTimeAsync(Math.min(stepMs, left));
+      }
+    },
+  };
+}
+function endRuns(): void {
+  for (const run of runs.splice(0)) {
+    run.alive = false;
+    for (const p of run.rigs) stopRig(p);
+  }
+}
+
 let live: PaceRig | undefined;
 beforeEach(() => {
   for (const level of ['log', 'warn', 'error'] as const) jest.spyOn(console, level).mockImplementation(() => undefined);
 });
 afterEach(() => {
+  endRuns();
   stopRig(live);
   live = undefined;
   jest.useRealTimers();
@@ -939,23 +987,39 @@ describe('R2 (L1): the latch has no arm; only an exact operator token releases i
     expect(start(`${MFC}=3000:30000@1`, dir, new ChallengeCooldown(), `${MFC}@junk`).pace.view(MFC, 0, 0)?.latched).toBe(false);
   });
 
+  // Each case owns its rigs (ownRun), and has 5 minutes: under a full suite one took over 120 s.
   it.each([[0, 100], [1000, 100], [3000, 100], [10_000, 100], [0, 85], [0, 75]])('N1: restart %i ms after a stop at %i min: the busiest 60 minutes stay at or under 900', async (delay, atMin) => {
+    const run = ownRun();
     const dir = tempDir();
-    live = paceRig({ dir, latencyMs: 300, bootHoldMs: undefined as any });
-    for (let i = 1; i <= 4000; i++) live.rig.enqueue(itemUrl(i));
-    await advance(atMin * MIN, 2000);
-    const first = live.rig.sendsTo(MFC).map(s => s.at);
-    stopRig(live);
-    live.store.close();
-    stores.splice(stores.indexOf(live.store), 1);
-    live = paceRig({ dir, latencyMs: 300, startAt: T0 + atMin * MIN + delay, bootHoldMs: undefined as any });
-    for (let i = 5001; i <= 9000; i++) live.rig.enqueue(itemUrl(i));
-    await advance(70 * MIN, 2000);
-    const second = live.rig.sendsTo(MFC).map(s => s.at);
+    const before = run.rig({ dir, latencyMs: 300, bootHoldMs: undefined as any });
+    for (let i = 1; i <= 4000; i++) before.rig.enqueue(itemUrl(i));
+    await run.advance(atMin * MIN, 2000);
+    const first = before.rig.sendsTo(MFC).map(s => s.at);
+    run.stop(before);
+    const after = run.rig({ dir, latencyMs: 300, startAt: T0 + atMin * MIN + delay, bootHoldMs: undefined as any });
+    for (let i = 5001; i <= 9000; i++) after.rig.enqueue(itemUrl(i));
+    await run.advance(70 * MIN, 2000);
+    const second = after.rig.sendsTo(MFC).map(s => s.at);
     const all = [...first, ...second].sort((a, b) => a - b);
     report(`N1 restart +${delay} ms at ${atMin} min: last-before to first-after (ms), busiest 60 min across`, [second[0] - first[first.length - 1], maxInWindow(all, HOUR)]);
     expect(second[0] - (atMin * MIN + delay)).toBeGreaterThanOrEqual(PACE.startMs);
     expect(maxInWindow(all, HOUR)).toBeLessThanOrEqual(PACE.sendCap);
+  }, 300_000);
+
+  it('N1 harness: a run whose test ended stops at its next step: no rig, no clock move, its rigs stopped', async () => {
+    const run = ownRun();
+    const rig = run.rig({ dir: tempDir(), latencyMs: 300 });
+    for (let i = 1; i <= 50; i++) rig.rig.enqueue(itemUrl(i));
+    const startedAt = Date.now();
+    // What a timed-out body does: it is mid-step when its test ends, then goes on to its next rig.
+    const body = run.advance(10 * MIN, 2000).then(() => run.rig({ dir: tempDir() }));
+    endRuns();
+    await expect(body).rejects.toThrow(/outlived its test/);
+    expect(Date.now() - startedAt).toBeLessThanOrEqual(2000);
+    const sent = rig.rig.sendsTo(MFC).length;
+    await advance(5 * MIN, 2000);
+    expect(rig.rig.sendsTo(MFC)).toHaveLength(sent);
+    expect(() => run.rig({ dir: tempDir() })).toThrow(/outlived its test/);
   });
 });
 
