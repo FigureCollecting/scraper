@@ -1,0 +1,316 @@
+/**
+ * LIST-TURN follow-ups. F2: a sweep page that fails in every sweep no longer hides the pages after it: after two
+ * sweeps in a row ended incomplete at that page, the next sweep skips it once. F3: a product whose post keeps
+ * failing (5xx) stops holding its page: after 24 failed passes it is remembered, tried once a sweep after the
+ * page's other new products, and forgotten on its first success. Simulated clock, fake scraper.
+ */
+import { MAX_FAILING_IDS, readListTurn } from '../../crawler/listTurn';
+import { createEmptyLedger, type Ledger } from '../../crawler/ledger';
+import { idRun, itemUrl } from '../helpers/pagedCatalogEngine';
+import { DAY_MS, HOUR_MS, T0, makeWorld } from '../helpers/listTurnWorld';
+import { logger } from '../../utils/logger';
+
+const iso = (ms: number): string => new Date(ms).toISOString();
+const ledgerOf = (siteId: string, ids: string[], turn?: unknown): Ledger => {
+  const l = createEmptyLedger(siteId);
+  for (const id of ids) l.enqueued[id] = { at: iso(T0 - 30 * DAY_MS), collectUrl: itemUrl(siteId, id) };
+  if (turn !== undefined) (l.recent as Record<string, unknown>).listTurn = turn;
+  return l;
+};
+/** A store of `pages` pages of `size`, the last one holding `last` ids. */
+const catalog = (pages: number, size = 10, last = size - 1) => ({ pageSize: size, items: idRun('p', 100_000, (pages - 1) * size + last) });
+const SOLARIS = { stores: ['solaris'], listTurn: { solaris: { fixed: 1, sweep: 2 } } };
+const REFUSED = { status: 502, body: { error: 'catalog failed', reported: true } };
+
+type World = ReturnType<typeof makeWorld>;
+/** Runs passes from pass `from` until a sweep ends (at most `max`); the pages of each pass and the end. */
+const sweepOf = async (w: World, from: number, max = 80) => {
+  const pages: number[][] = [];
+  for (let h = from; h < from + max; h++) {
+    w.at(h);
+    const p = await w.pass();
+    pages.push(p.pages('solaris'));
+    const ended = p.store('solaris').listTurn!.sweepEnded;
+    if (ended) return { pages, ended, next: h + 1 };
+  }
+  throw new Error('no sweep ended');
+};
+
+describe('F2. a sweep page that fails in every sweep', () => {
+  const refusing = (pages: number) => {
+    const spec = catalog(pages);
+    let refuse = new Set([9]);
+    const w = makeWorld({ solaris: spec }, {
+      cfg: SOLARIS,
+      ledgers: { solaris: ledgerOf('solaris', spec.items) },
+      reply: (_s, p) => (refuse.has(p) ? REFUSED : undefined),
+    });
+    return { w, refuse: (pages: number[]) => { refuse = new Set(pages); } };
+  };
+
+  it('after two sweeps ended incomplete at it, the next sweep skips it once, logs it, counts it, and reads on to the end', async () => {
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const { w } = refusing(98);
+    const passes: number[][] = [];
+    const skipped: number[][] = [];
+    for (let h = 0; h < 17; h++) {
+      w.at(h);
+      const p = await w.pass();
+      passes.push(p.pages('solaris'));
+      skipped.push(p.store('solaris').listTurn!.skipped);
+    }
+    const sweep = [[1, 2, 3], [1, 4, 5], [1, 6, 7], [1, 8, 9], [1, 9], [1, 9]];
+    expect(passes).toEqual([...sweep, ...sweep, [1, 2, 3], [1, 4, 5], [1, 6, 7], [1, 8, 10], [1, 11, 12]]);
+    expect(skipped[15]).toEqual([9]);
+    expect(skipped.filter((s) => s.length > 0)).toHaveLength(1);
+    const skips = warn.mock.calls.filter(([m]) => String(m).includes('skips'));
+    expect(skips).toEqual([[expect.any(String), { siteId: 'solaris', page: 9, sweeps: 2 }]]);
+    // The skip sent no request: page 10 is the pass's second sweep page, inside the hour's 3.
+    expect(w.turn('solaris')?.failedAt).toBeUndefined();
+  });
+
+  it('the skipping sweep ends at the store\'s end, and the next sweep asks the page again', async () => {
+    const { w } = refusing(98);
+    const a = await sweepOf(w, 0);
+    const b = await sweepOf(w, a.next);
+    expect([a.ended, b.ended]).toMatchObject([{ end: 'incomplete', pages: 8 }, { end: 'incomplete', pages: 8 }]);
+    expect(w.turn('solaris')?.failedAt).toEqual({ page: 9, sweeps: 2 });
+    const c = await sweepOf(w, b.next);
+    expect(c.ended).toMatchObject({ end: 'end', pages: 98 });
+    expect(c.pages.flat().filter((p) => p === 9)).toEqual([]);
+    expect(Math.max(...c.pages.flat())).toBe(99);
+    const d = await sweepOf(w, c.next);
+    expect(d.pages.flat().filter((p) => p === 9)).toEqual([9, 9, 9]);
+    expect(d.ended).toMatchObject({ end: 'incomplete', pages: 8 });
+    expect(w.turn('solaris')?.failedAt).toEqual({ page: 9, sweeps: 1 });
+  });
+
+  it('7 days: page 9 is asked 18 times (84 before), every page to 98 is read, never more than 3 list reads an hour', async () => {
+    const { w } = refusing(98);
+    let asks = 0;
+    let deepest = 0;
+    let most = 0;
+    const ends: string[] = [];
+    for (let h = 0; h < 7 * 24; h++) {
+      w.at(h);
+      const p = await w.pass();
+      const pages = p.pages('solaris');
+      asks += pages.filter((x) => x === 9).length;
+      deepest = Math.max(deepest, ...pages);
+      most = Math.max(most, pages.length);
+      const ended = p.store('solaris').listTurn!.sweepEnded;
+      if (ended) ends.push(ended.end);
+    }
+    process.stdout.write(`[F2] 7 days: page 9 asked ${asks}, deepest ${deepest}, most reads in a pass ${most}, sweep ends ${JSON.stringify(ends)}\n`);
+    expect(asks).toBe(18);
+    expect(deepest).toBe(99);
+    expect(most).toBe(3);
+    expect(ends).toEqual(['incomplete', 'incomplete', 'end', 'incomplete', 'incomplete', 'end', 'incomplete', 'incomplete']);
+  });
+
+  it('two incomplete ends at different pages skip nothing', async () => {
+    const { w, refuse } = refusing(14);
+    const a = await sweepOf(w, 0);
+    refuse([10]);
+    const b = await sweepOf(w, a.next);
+    expect([a.ended.pages, b.ended.pages]).toEqual([8, 9]);
+    expect(w.turn('solaris')?.failedAt).toEqual({ page: 10, sweeps: 1 });
+    refuse([]);
+    const c = await sweepOf(w, b.next);
+    expect(c.pages.flat()).toEqual(expect.arrayContaining([9, 10]));
+    expect(c.ended).toMatchObject({ end: 'end', pages: 14 });
+    expect(w.turn('solaris')?.failedAt).toBeUndefined();
+  });
+
+  it('an end between two incomplete ends breaks the row: nothing is skipped', async () => {
+    const { w, refuse } = refusing(14);
+    const a = await sweepOf(w, 0);
+    refuse([]);
+    const b = await sweepOf(w, a.next);
+    expect(b.ended).toMatchObject({ end: 'end' });
+    expect(w.turn('solaris')?.failedAt).toBeUndefined();
+    refuse([9]);
+    const c = await sweepOf(w, b.next);
+    expect(c.ended).toMatchObject({ end: 'incomplete', pages: 8 });
+    const d = await sweepOf(w, c.next);
+    expect(d.pages.flat().filter((p) => p === 9)).toEqual([9, 9, 9]);
+  });
+
+  it('a confirming page (after a short one) is never skipped: the sweep could not say where the list ends', async () => {
+    const spec = catalog(8);
+    const w = makeWorld({ solaris: spec }, { cfg: SOLARIS, ledgers: { solaris: ledgerOf('solaris', spec.items) }, reply: (_s, p) => (p === 9 ? REFUSED : undefined) });
+    const a = await sweepOf(w, 0);
+    const b = await sweepOf(w, a.next);
+    expect(w.turn('solaris')?.failedAt).toEqual({ page: 9, sweeps: 2 });
+    const c = await sweepOf(w, b.next);
+    expect(c.pages.flat().filter((p) => p === 9)).toEqual([9, 9, 9]);
+    expect(c.ended).toMatchObject({ end: 'incomplete', pages: 8 });
+    expect(w.turn('solaris')?.failedAt).toEqual({ page: 9, sweeps: 3 });
+  });
+
+  it('a skip waits for a sweep page left: a pass whose sweep pages were spent skips nothing', async () => {
+    const spec = catalog(30);
+    const turn = { sweep: { next: 9, startedAt: iso(T0) }, failedAt: { page: 9, sweeps: 2 }, hour: { start: iso(T0), reads: 3, posts: 0 } };
+    const w = makeWorld({ solaris: spec }, { cfg: SOLARIS, ledgers: { solaris: ledgerOf('solaris', spec.items, turn) } });
+    const p = await w.pass();
+    expect(p.calls).toEqual([]);
+    expect(p.store('solaris').listTurn!.skipped).toEqual([]);
+    expect(w.turn('solaris')?.sweep).toMatchObject({ next: 9 });
+    w.at(1);
+    const q = await w.pass();
+    expect(q.pages('solaris')).toEqual([1, 10, 11]);
+    expect(q.store('solaris').listTurn!.skipped).toEqual([9]);
+  });
+
+  it.each([
+    ['a fixed page is read on every pass, so it is never skipped', { solaris: { fixed: 2, sweep: 1 } }, 2, 30, [1, 2, 3]],
+    ['page 100 has no page after it, so it is never skipped', { solaris: { fixed: 1, sweep: 2 } }, 100, 101, [1, 100]],
+  ])('%s', async (_label, listTurn, at, pages, read) => {
+    const spec = catalog(pages);
+    const turn = { sweep: { next: at, startedAt: iso(T0) }, failedAt: { page: at, sweeps: 2 }, hour: { start: iso(T0 - HOUR_MS), reads: 0, posts: 0 } };
+    const w = makeWorld({ solaris: spec }, { cfg: { ...SOLARIS, listTurn }, ledgers: { solaris: ledgerOf('solaris', spec.items, turn) } });
+    const p = await w.pass();
+    expect(p.pages('solaris')).toEqual(read);
+    expect(p.store('solaris').listTurn!.skipped).toEqual([]);
+  });
+
+  it('the saved row is checked: a bad one is dropped; an aged sweep breaks the row', () => {
+    const hour = { start: iso(T0), reads: 0, posts: 0 };
+    const ok = readListTurn({ hour, failedAt: { page: 9, sweeps: 2 } }, T0);
+    expect(ok.state.failedAt).toEqual({ page: 9, sweeps: 2 });
+    for (const bad of [{ page: 0, sweeps: 2 }, { page: 101, sweeps: 2 }, { page: 9, sweeps: 0 }, { page: 9 }, { page: '9', sweeps: 2 }, [9, 2], 'x']) {
+      const r = readListTurn({ hour, failedAt: bad }, T0);
+      expect([bad, r.state.failedAt, r.problems]).toEqual([bad, undefined, []]);
+    }
+    const aged = readListTurn({ hour, sweep: { next: 5, startedAt: iso(T0 - 15 * DAY_MS) }, failedAt: { page: 9, sweeps: 2 } }, T0);
+    expect(aged.state.failedAt).toBeUndefined();
+  });
+});
+
+describe('F3. a product whose post keeps failing', () => {
+  const spec = { pageSize: 10, items: idRun('p', 1000, 95) };
+  const bad = spec.items[45];
+  const good = spec.items[47];
+  const failingWorld = (opts: { unknown?: string[]; turn?: unknown; failing?: () => boolean } = {}) => {
+    const unknown = opts.unknown ?? [bad];
+    const failing = opts.failing ?? (() => true);
+    return makeWorld({ solaris: spec }, {
+      cfg: SOLARIS,
+      ledgers: { solaris: ledgerOf('solaris', spec.items.filter((i) => !unknown.includes(i)), opts.turn) },
+      ingest: (u) => (u.endsWith(`/${bad}`) && failing() ? { status: 500 } : undefined),
+    });
+  };
+
+  it('stalls its page 24 passes in the first sweep only; later sweeps try it once each and do not wait on it', async () => {
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const w = failingWorld();
+    const ends: number[] = [];
+    const tries: number[] = [];
+    for (let h = 0; h < 24 * 5; h++) {
+      w.at(h);
+      const p = await w.pass();
+      if (p.posts('solaris').includes(bad)) tries.push(h);
+      if (p.store('solaris').listTurn!.sweepEnded) ends.push(h);
+    }
+    process.stdout.write(`[F3] 5 days: sweeps ended at passes ${JSON.stringify(ends)}; tried at ${JSON.stringify(tries.slice(24))}\n`);
+    // Before: 27, 55, 83, 111. A sweep of this store takes 5 passes.
+    expect(ends).toEqual([27, ...Array.from({ length: 18 }, (_, i) => 32 + 5 * i)]);
+    expect(tries).toEqual([...Array.from({ length: 24 }, (_, i) => i + 1), ...Array.from({ length: 19 }, (_, i) => 29 + 5 * i)]);
+    expect(warn.mock.calls.filter(([m]) => String(m).includes('remembered'))).toEqual([[expect.any(String), { siteId: 'solaris', itemId: bad, passes: 24 }]]);
+    expect(w.turn('solaris')?.failing).toEqual([{ id: bad, fails: 43, sweep: iso(T0 + 118 * HOUR_MS) }]);
+  });
+
+  it('once remembered it goes after the page\'s other new products, so they are posted', async () => {
+    const w = failingWorld({ unknown: [bad, good] });
+    for (let h = 0; h < 28; h++) {
+      w.at(h);
+      const p = await w.pass();
+      expect(p.posts('solaris')).not.toContain(good);
+    }
+    w.at(28);
+    expect((await w.pass()).posts('solaris')).toEqual([]);
+    w.at(29);
+    expect((await w.pass()).posts('solaris')).toEqual([good, bad]);
+    expect(w.known('solaris')).toContain(good);
+  });
+
+  it('is forgotten on its first success', async () => {
+    let fails = true;
+    const info = jest.spyOn(logger, 'info').mockImplementation(() => undefined);
+    const w = failingWorld({ failing: () => fails });
+    for (let h = 0; h < 28; h++) {
+      w.at(h);
+      await w.pass();
+    }
+    expect(w.turn('solaris')?.failing).toEqual([{ id: bad, fails: 24, sweep: iso(T0) }]);
+    fails = false;
+    w.at(28);
+    await w.pass();
+    w.at(29);
+    expect((await w.pass()).posts('solaris')).toEqual([bad]);
+    expect(w.turn('solaris')).not.toHaveProperty('failing');
+    expect(w.known('solaris')).toContain(bad);
+    expect(info.mock.calls.filter(([m]) => String(m).includes('forgotten'))).toEqual([[expect.any(String), { siteId: 'solaris', itemId: bad }]]);
+  });
+
+  it('fewer than 24 failed passes, then a success: never remembered, the page waits as before', async () => {
+    let n = 0;
+    const w = failingWorld({ failing: () => ++n <= 5 });
+    const pages: number[][] = [];
+    for (let h = 0; h < 9; h++) {
+      w.at(h);
+      pages.push((await w.pass()).pages('solaris'));
+      if (h === 3) expect(w.turn('solaris')?.failing).toEqual([{ id: bad, fails: 3, sweep: iso(T0) }]);
+    }
+    expect(pages).toEqual([[1, 2, 3], [1, 4, 5], [1, 5], [1, 5], [1, 5], [1, 5], [1, 5, 6], [1, 7, 8], [1, 9, 10]]);
+    expect(w.turn('solaris')).not.toHaveProperty('failing');
+  });
+
+  it('on the fixed page 1 it no longer stops every pass: after 24 it is tried once a sweep', async () => {
+    const top = spec.items[2];
+    const w = makeWorld({ solaris: spec }, {
+      cfg: SOLARIS,
+      ledgers: { solaris: ledgerOf('solaris', spec.items.filter((i) => i !== top)) },
+      ingest: (u) => (u.endsWith(`/${top}`) ? { status: 500 } : undefined),
+    });
+    const passes: number[][] = [];
+    const tries: number[] = [];
+    for (let h = 0; h < 36; h++) {
+      w.at(h);
+      const p = await w.pass();
+      passes.push(p.pages('solaris'));
+      if (p.posts('solaris').includes(top)) tries.push(h);
+    }
+    // 24 passes stall on page 1 (the sweep's first page); then the sweep moves, and the product is tried once per sweep.
+    expect(passes.slice(0, 24)).toEqual(Array(24).fill([1]));
+    expect(passes.slice(24, 36)).toEqual([[1, 2, 3], [1, 4, 5], [1, 6, 7], [1, 8, 9], [1, 10, 11], [1], [1, 2, 3], [1, 4, 5], [1, 6, 7], [1, 8, 9], [1, 10], [1]]);
+    expect(tries).toEqual([...Array.from({ length: 24 }, (_, i) => i), 29, 35]);
+  });
+
+  it('the list is bounded: the oldest id is dropped for a new one', async () => {
+    const old = Array.from({ length: MAX_FAILING_IDS }, (_, i) => ({ id: `old${i}`, fails: 30, sweep: iso(T0 - DAY_MS) }));
+    const w = failingWorld({ turn: { failing: old, hour: { start: iso(T0 - DAY_MS), reads: 0, posts: 0 } } });
+    w.at(0);
+    await w.pass();
+    w.at(1);
+    await w.pass();
+    const failing = w.turn('solaris')?.failing as Array<{ id: string }>;
+    expect(failing).toHaveLength(MAX_FAILING_IDS);
+    expect(failing[0].id).toBe('old1');
+    expect(failing[MAX_FAILING_IDS - 1]).toEqual({ id: bad, fails: 1, sweep: iso(T0) });
+  });
+
+  it('the saved list is checked: bad entries are dropped, at most the newest 200 are kept', () => {
+    expect(MAX_FAILING_IDS).toBe(200);
+    const hour = { start: iso(T0), reads: 0, posts: 0 };
+    const good1 = { id: 'a', fails: 3, sweep: iso(T0) };
+    const r = readListTurn({ hour, failing: [good1, { id: '', fails: 1, sweep: iso(T0) }, { id: 'b', fails: -1, sweep: iso(T0) }, { id: 'c', fails: 1 }, { id: 'd', fails: 1, sweep: 'x' }, 'e', null] }, T0);
+    expect(r.state.failing).toEqual([good1]);
+    expect(r.problems).toEqual([]);
+    expect(readListTurn({ hour, failing: 'x' }, T0).state).not.toHaveProperty('failing');
+    expect(readListTurn({ hour, failing: [] }, T0).state).not.toHaveProperty('failing');
+    const many = Array.from({ length: 250 }, (_, i) => ({ id: `i${i}`, fails: 1, sweep: iso(T0) }));
+    const kept = readListTurn({ hour, failing: many }, T0).state.failing!;
+    expect([kept.length, kept[0].id, kept[199].id]).toEqual([200, 'i50', 'i249']);
+  });
+});
