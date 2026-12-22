@@ -73,7 +73,10 @@
  *     `pool: {scope, malformed, hosts: [{host, mode, picks60m, topBucketShare60m, uniformPicks60m,
  *     agedPicks60m, agedShare60m, forcedPicks60m, agedCount, p99WaitH60m, maxWaitH60m, redraws60m,
  *     scanFallbacks60m, retryPicks60m}]}` (the queue's POOL-SELECT dispatch per host, QB-U19: which
- *     hosts SCRAPE_POOL_SELECT pools, and the trailing hour of their picks; zeros when off).
+ *     hosts SCRAPE_POOL_SELECT pools, and the trailing hour of their picks; zeros when off), and
+ *     `listingReport: {enabled, stores, disabled, inFlight, sent, outcomes, unreadable, acked, skipped, retried,
+ *     lost, lostBy: {spine, messageTooLarge, shutdown}, invalid, spineFault}` (SCRAPE_CATALOG_REPORT_LISTS, U6: the
+ *     list pages sent to the spine and why the rest were not; `enabled: false` with zeros when off).
  *     A browser-pool-health failure still degrades to 500, now carrying { status:'degraded',
  *     challengeCooldowns, cfCookies, error } — both lists survive (neither lister can throw).
  */
@@ -93,6 +96,7 @@ import type { PluginsView } from '../services/pluginBootstrap.js';
 import type { HostClockView } from '../services/hostClock.js';
 import type { MaxPagesGuardView } from '../services/maxPagesGuard.js';
 import type { PoolView } from '../services/poolDispatch.js';
+import type { ListingReportView } from '../services/listingReport.js';
 
 export interface HealthDeps {
   /** The service version (package.json). */
@@ -208,6 +212,11 @@ export interface HealthDeps {
    * Zeros for a FIFO host (and every host when the knob is off). Counters only, never throws.
    */
   getPool: () => PoolView;
+  /**
+   * The list report's counters (listingReportView(), U6): pages sent to the spine by outcome, the acks, and why the
+   * rest were not sent. Optional: absent = no `listingReport` key. Counters only; never throws.
+   */
+  getListingReport?: () => ListingReportView;
 }
 
 export function createHealthRoutes(deps: HealthDeps): Router {
@@ -254,6 +263,7 @@ export function createHealthRoutes(deps: HealthDeps): Router {
         hostClock: deps.getHostClock(),
         maxPagesGuard: deps.getMaxPagesGuard(),
         pool: deps.getPool(),
+        ...(deps.getListingReport ? { listingReport: deps.getListingReport() } : {}),
         timestamp: new Date().toISOString(),
       });
     } catch (error) {
@@ -287,6 +297,7 @@ export function createHealthRoutes(deps: HealthDeps): Router {
         maxPagesGuard: deps.getMaxPagesGuard(),
         // So do waits past the age cap and forced picks (the starvation alarm's inputs).
         pool: deps.getPool(),
+        ...(deps.getListingReport ? { listingReport: deps.getListingReport() } : {}),
         error: error instanceof Error ? error.message : 'Unknown error',
       });
     }

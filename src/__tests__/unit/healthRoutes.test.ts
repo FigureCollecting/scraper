@@ -963,3 +963,15 @@ describe('createHealthRoutes — pool', () => {
     expect(res.body.pool).toEqual({ scope: 'off', malformed: false, hosts: [] });
   });
 });
+
+describe('GET /health/detailed listingReport (U6)', () => {
+  it('carries the list report counters on the healthy and the degraded response, and has no key without the dep', async () => {
+    const { listingReportView } = await import('../../services/listingReport');
+    const view = { ...listingReportView(), enabled: true, stores: ['shop'], sent: 3 };
+    const ok = await request(build({ getListingReport: () => view })).get('/health/detailed');
+    expect(ok.body.listingReport).toEqual(view);
+    const degraded = await request(build({ getListingReport: () => view, getBrowserPoolHealth: async () => { throw new Error('pool down'); } })).get('/health/detailed');
+    expect([degraded.status, degraded.body.listingReport]).toEqual([500, view]);
+    expect((await request(build()).get('/health/detailed')).body).not.toHaveProperty('listingReport');
+  });
+});

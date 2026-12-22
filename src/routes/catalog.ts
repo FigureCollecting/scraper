@@ -7,7 +7,9 @@
  * The request header `x-known-items: 1` says the caller already knows items of the store: an empty first page
  * is then a 502. `x-list-axis: recent | backfill` names the phase that asks, for the failure row. A 502 with
  * `reported: true` has that row written. `pageCap: true` on a 200 = the store answered 400 past its
- * last page.
+ * last page. `x-list-sweep: <ISO instant>` names the crawler's sweep the read belongs to, and
+ * `x-list-sweep-start: 1` says the read would start it; both are for the list report only
+ * (listingReport.ts), change nothing in the answer, and a malformed value is counted and ignored.
  *
  * GET /catalog?store=<siteId>&range=1&from=<id>&count=<n> — the ID-RANGE axis of the same feed: a
  * SYNTHESIZED window of `count` ids walking DOWN from `from` for a store whose ids are sequential
@@ -34,6 +36,7 @@
  */
 import { Router, type Request, type Response } from 'express';
 import type { Catalog, CatalogAsk } from '../driver/assembleCatalog.js';
+import { parseListSweep } from '../services/listingReport.js';
 
 /** A positive integer from the raw query value; undefined when absent; null when present but invalid. */
 const parsePositiveInt = (p: unknown): number | undefined | null => {
@@ -184,9 +187,11 @@ export function createCatalogRoute(catalog: Catalog): Router {
     }
     try {
       const axis = req.get('x-list-axis');
+      const sweep = parseListSweep(req.get('x-list-sweep'), req.get('x-list-sweep-start'));
       const ask: CatalogAsk = {
         ...(req.get('x-known-items') === '1' ? { known: true } : {}),
         ...(axis === 'recent' || axis === 'backfill' ? { axis } : {}),
+        ...(sweep !== undefined ? { sweep } : {}),
       };
       const result = await (Object.keys(ask).length > 0 ? catalog.catalog(store, page, ask) : catalog.catalog(store, page));
       switch (result.status) {

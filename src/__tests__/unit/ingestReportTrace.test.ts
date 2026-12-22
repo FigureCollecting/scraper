@@ -20,9 +20,13 @@ import { create } from '@bufbuild/protobuf';
 import {
   CaptureAckSchema,
   FetchFailureAckSchema,
+  ListingPageAckSchema,
+  ListingPageOutcome,
+  ListingPageSchema,
   SpineIngest,
   type CaptureBatch,
   type FetchFailure,
+  type ListingPage,
 } from '@figurecollecting/ingest-contract';
 import { startTracing, type Tracing } from '@figurecollecting/fc-shared/server/tracing';
 import { createLogger } from '@figurecollecting/fc-shared/server/log';
@@ -30,12 +34,13 @@ import { rpcClientInterceptor } from '@figurecollecting/fc-shared/server/connect
 import { CaptureReporter, resetCaptureReportStats, type StoredCaptureReport } from '../../services/captureReporter';
 import { FailureReporter, resetFetchFailureReportStats, type FetchFailureReport } from '../../services/failureReporter';
 import { installOutboundRpcInterceptors } from '../../services/outboundRpc';
+import { ListingReporter } from '../../services/listingReporter';
 import { buildRawCapture } from '../../services/captureSink';
 import { ObjectStoreCaptureSink, type ObjectStore } from '../../services/objectStoreCaptureSink';
 import { keepingExporter, traceIdOf } from '../helpers/jobTelemetry';
 
 interface SpineCall {
-  method: 'ReportCapture' | 'ReportFetchFailure';
+  method: 'ReportCapture' | 'ReportFetchFailure' | 'ReportListingPage';
   itemId: string;
   traceparent: string | null;
 }
@@ -57,6 +62,10 @@ async function startSpine(): Promise<Spine> {
       reportFetchFailure: (req: FetchFailure, ctx: HandlerContext) => {
         calls.push({ method: 'ReportFetchFailure', itemId: req.source?.itemId ?? '', traceparent: ctx.requestHeader.get('traceparent') });
         return create(FetchFailureAckSchema, {});
+      },
+      reportListingPage: (req: ListingPage, ctx: HandlerContext) => {
+        calls.push({ method: 'ReportListingPage', itemId: req.items[0]?.itemId ?? '', traceparent: ctx.requestHeader.get('traceparent') });
+        return create(ListingPageAckSchema, { written: req.items.length });
       },
     });
   };
@@ -97,6 +106,17 @@ const failureReport = (itemId: string): FetchFailureReport => ({
   origin: 'ingest',
   reasonClass: 'timeout',
 });
+const listingPage = (itemId: string): ListingPage =>
+  create(ListingPageSchema, {
+    site: 'shop',
+    url: 'https://shop.example.test/products.json?limit=250&page=1',
+    page: 1,
+    pageLimit: 250,
+    readAt: '2026-12-22T11:00:00.000Z',
+    outcome: ListingPageOutcome.SERVED,
+    httpStatus: 200,
+    items: [{ itemId, tags: { values: [] }, variants: [{ variantId: '1' }] }],
+  });
 
 /**
  * The two ledger calls, each through its real reporter and transport, to the spine at `base`. The reporter is made
@@ -116,6 +136,15 @@ const LEDGER: Array<[SpineCall['method'], (base: string) => (itemId: string) => 
     base => {
       const reporter = new FailureReporter({ baseUrl: base, retryDelayMs: 0 });
       return itemId => reporter.report(failureReport(itemId));
+    },
+  ],
+  [
+    'ReportListingPage',
+    base => {
+      const reporter = new ListingReporter({ baseUrl: base, retryDelayMs: 0, warn: () => undefined });
+      return async itemId => {
+        await reporter.send(listingPage(itemId));
+      };
     },
   ],
 ];

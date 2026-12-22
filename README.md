@@ -1615,6 +1615,13 @@ See `.env.example` for complete configuration template.
   - At most 4 pages in flight, each at most 8 MiB. A page past either limit, one redirected to another store, list or page, or one the raw store did not take, is dropped and counted in one `[LIST-KEEP] WARN` line a minute
   - A page the spine did not take stays stored and is logged as `stored but NOT reported`
 
+- `SCRAPE_CATALOG_REPORT_LISTS`: a csv of siteIds whose list pages are sent to the spine with `ReportListingPage` (ingest-contract 0.14.0). Unset or empty (default) = off: no client is built and `GET /catalog` answers as before
+  - Needs `INGEST_BASE_URL`; armed without it, nothing is built and one boot WARN says so. A malformed entry, or `all`/`off`, is ignored with a boot WARN
+  - Each page the store answered goes as SERVED (its products, prices, availability and tags from the ruleset's `extractListingFacts`), UNREADABLE (0 items, never a page short by a product) or REFUSED (the store's status). An answer without an HTTP status, a redirected page, a ruleset without the hook, a list address without `limit`, and a message over 4 MiB are counted and not sent
+  - The store gets no extra request and the answer never waits: one page in flight per store and 4 overall, the rest dropped and counted. The crawler's sweep comes from the `x-list-sweep` / `x-list-sweep-start` headers
+  - UNAVAILABLE and DEADLINE_EXCEEDED are retried for about 4 minutes, ABORTED and INTERNAL once, each time with the same message. INVALID_ARGUMENT is never retried. UNIMPLEMENTED turns the report off until the process restarts. A clean shutdown waits up to 5 s for pages in flight and counts the rest lost
+  - The counters are `listingReport` on `GET /health/detailed` (`sent`, `outcomes`, `acked`, `skipped`, `lost` with `lostBy`, `invalid`, `spineFault`, `disabled`)
+
 - `IMAGE_HOST_POLICY_JSON`: Inline `{ host: rule }` table saying how each IMAGE host is fetched — see **Image bytes lanes** below
   - Unset/blank (default): the built-in table, which is the permaban alone
   - Unparseable or not an object → ONE warning, and `IMAGE_HOST_POLICY_FILE` is consulted instead (a malformed inline edit never stands in for the file an operator also mounted)

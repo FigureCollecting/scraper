@@ -1154,12 +1154,13 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
    * recentMaxPages past a saved backfill cursor), and one shared axis label would collapse the two
    * axes' failures onto one row — one attempts counter, and no way to see which axis is broken.
    */
-  const fetchPage = (st: StoreState, page: number, phase: 'recent' | 'backfill'): Promise<PageOutcome> => {
+  const fetchPage = (st: StoreState, page: number, phase: 'recent' | 'backfill', sweep: Record<string, string> = {}): Promise<PageOutcome> => {
     // Page 1 of a store we know items of cannot honestly be empty; only the engine can say so AND name who
     // answered, so it is told (the `x-known-items` header) and fails an empty page 1 itself.
     // The phase goes with it, so the row the engine writes is the one this crawler's own rows use (listingTarget).
+    // `sweep`: the list turn's sweep headers (listTurnPhase), none on any other read.
     const known = page === 1 && Object.keys(st.ledger!.enqueued).length > 0;
-    return fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase, { 'x-list-axis': phase, ...(known ? { 'x-known-items': '1' } : {}) });
+    return fetchCatalog(st, catalogUrl(st.siteId, page), { page }, phase, { 'x-list-axis': phase, ...(known ? { 'x-known-items': '1' } : {}), ...sweep });
   };
 
   /**
@@ -1600,7 +1601,11 @@ export async function runCrawlerPass(config: CrawlerConfig, deps: CrawlerDeps): 
       turn.hour.reads++;
       const askedAt = iso();
       if (!(await persist(st))) return undefined;
-      const out = await fetchPage(st, page, phase);
+      // U6: the read names its sweep for the scraper's list report. A read of the sweep's next page carries the
+      // sweep's id; page 1 with no sweep under way would START one under askedAt (below), so it says so; any other
+      // read (a fixed page while the sweep is elsewhere) belongs to no sweep and carries neither.
+      const inSweep: Record<string, string> = turn.sweep ? (page === turn.sweep.next ? { 'x-list-sweep': turn.sweep.startedAt } : {}) : page === 1 ? { 'x-list-sweep': askedAt, 'x-list-sweep-start': '1' } : {};
+      const out = await fetchPage(st, page, phase, inSweep);
       if (out.kind !== 'page') {
         const failing = turn.sweep;
         if (failing && page === failing.next && out.reason === 'failed') {
