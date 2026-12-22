@@ -18,7 +18,9 @@ import {
   MAX_LIST_REPORTS_IN_FLIGHT,
   MAX_LISTING_MESSAGE_BYTES,
   MAX_REPORTED_PAGE_BYTES,
+  LIST_REPORT_DRAIN_MS,
   checkFacts,
+  drainListingReport,
   getListingReport,
   listingReportView,
   parseListSweep,
@@ -596,7 +598,8 @@ describe('L9: off by default and scoped', () => {
     await e.get(2);
     await e.settled();
     expect(s.pages).toHaveLength(1);
-    expect(e.report!.view()).toMatchObject({ disabled: true, skipped: { disabled: 2 } });
+    // The page the spine answered UNIMPLEMENTED was sent and not taken: lost by the spine, never also "skipped".
+    expect(e.report!.view()).toMatchObject({ disabled: true, sent: 1, lost: 1, lostBy: { spine: 1 }, skipped: { disabled: 1 } });
   });
 
   it.each([['lost', 'lost'], ['invalid', 'invalid']] as const)('a page the spine never took (%s) is counted', async (result, counter) => {
@@ -733,7 +736,74 @@ describe('U5b-C1: a message past the cap is never sent and never truncated', () 
   });
 
   it('the health view when off carries the same lostBy keys at zero', () => {
-    expect(listingReportView().lostBy).toEqual({ spine: 0, messageTooLarge: 0 });
+    expect(listingReportView().lostBy).toEqual({ spine: 0, messageTooLarge: 0, shutdown: 0 });
+  });
+});
+
+describe('S3: the behaviours the review\'s surviving mutants named', () => {
+  it('X15: a parser that answers with a Promise is awaited: the page goes SERVED with its items', async () => {
+    const e = engine(() => ({ status: 200, body: listBody(3) }), { facts: async (body: string) => strictFacts(body) });
+    await e.get(1);
+    await e.settled();
+    expect(e.pages.map((p) => [p.outcome, p.items.length])).toEqual([[ListingPageOutcome.SERVED, 3]]);
+  });
+
+  it('X10: a 429 from a pause host (the gate holds it) is sent as REFUSED 429', async () => {
+    process.env.SCRAPE_HOST_PAUSE = HOST;
+    const e = engine(() => ({ status: 429, body: 'slow down' }));
+    const answered = await e.get(2, sweepHeaders());
+    await e.settled();
+    expect(answered.text).toContain('429');
+    expect(e.pages.map((p) => [p.outcome, p.httpStatus, p.items.length, p.sweepId])).toEqual([[ListingPageOutcome.REFUSED, 429, 0, SWEEP]]);
+  });
+
+  it('X9: an empty page 1 of a store with known items is reported once (SERVED, 0 items), though /catalog answers it failed', async () => {
+    const e = engine(() => ({ status: 200, body: listBody(0) }));
+    const answered = await e.get(1, { 'x-known-items': '1' });
+    await e.settled();
+    expect(answered.status).toBe(502);
+    expect(e.pages.map((p) => [p.outcome, p.items.length])).toEqual([[ListingPageOutcome.SERVED, 0]]);
+    expect(e.report!.view()).toMatchObject({ sent: 1, outcomes: { served: 1, refused: 0, unreadable: 0 } });
+    // A second offer of the same page would be dropped as storeBusy while the first is in flight: none was made.
+    expect(Object.values(e.report!.view().skipped).reduce((a, b) => a + b, 0)).toBe(0);
+  });
+});
+
+describe('S2: a clean shutdown waits a bounded time and names what it abandoned', () => {
+  const offer = (report: ListingReport) => report.offer({ siteId: 'shop', page: 1, url: listUrl(1), status: 403, outcome: 'refused', ruleset: { extractListingFacts: strictFacts } });
+
+  it('nothing in flight: drained at once, nothing counted or said', async () => {
+    const report = new ListingReport('shop', { sender: spine().sender });
+    expect(await report.drain(1_000)).toEqual({ drained: true, abandoned: 0 });
+    expect(report.view()).toMatchObject({ lost: 0, lostBy: { shutdown: 0 } });
+    expect(logs.filter((l) => l.includes('shutdown'))).toEqual([]);
+  });
+
+  it('a page that settles inside the wait is delivered, not abandoned', async () => {
+    const s = spine();
+    const report = new ListingReport('shop', { sender: s.sender });
+    offer(report);
+    expect(await report.drain(1_000)).toEqual({ drained: true, abandoned: 0 });
+    expect(report.view()).toMatchObject({ acked: { pages: 1 }, lost: 0 });
+  });
+
+  it('a page still in flight at the end of the wait is counted lost (shutdown) and named in one WARN line', async () => {
+    const report = new ListingReport('shop', { sender: spine({ hang: true }).sender });
+    offer(report);
+    const started = Date.now();
+    expect(await report.drain(30)).toEqual({ drained: false, abandoned: 1 });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(report.view()).toMatchObject({ lost: 1, lostBy: { spine: 0, messageTooLarge: 0, shutdown: 1 } });
+    expect(logs).toContainEqual(expect.stringContaining('[LIST-REPORT] WARN 1 list page(s) still in flight at shutdown abandoned (lost)'));
+  });
+
+  it('drainListingReport: off = nothing to wait for; on = the process instance, within LIST_REPORT_DRAIN_MS by default', async () => {
+    expect(await drainListingReport()).toEqual({ drained: true, abandoned: 0 });
+    const report = new ListingReport('shop', { sender: spine({ hang: true }).sender });
+    setListingReport(report);
+    offer(report);
+    expect(await drainListingReport(20)).toEqual({ drained: false, abandoned: 1 });
+    expect(LIST_REPORT_DRAIN_MS).toBe(5_000);
   });
 });
 

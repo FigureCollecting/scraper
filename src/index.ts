@@ -17,7 +17,7 @@ import { hostPause } from './services/hostPause.js';
 import { ADAPTIVE_PACE_ENV, LATCH_RELEASE_ENV, startAdaptivePace } from './services/adaptivePace.js';
 import { getMaxPagesGuard } from './services/maxPagesGuard.js';
 import { getListKeep } from './services/listKeep.js';
-import { getListingReport, listingReportView } from './services/listingReport.js';
+import { drainListingReport, getListingReport, listingReportView } from './services/listingReport.js';
 import { announcePoolDispatch, getPoolDispatch } from './services/poolDispatch.js';
 import { LOOKUP_MIN_FETCH_MS, resolveLookupStoreTimeoutMs } from './driver/assembleLookup.js';
 import { residentialEgressView } from './services/residentialEgress.js';
@@ -287,6 +287,10 @@ async function gracefulShutdown(signal: string): Promise<void> {
   if (!flushed.drained) {
     console.warn(`[PAGE-SCRAPER] Raw-capture queue not fully drained — ${flushed.abandoned} capture(s) abandoned`);
   }
+
+  // The list pages still being sent to the spine (SCRAPE_CATALOG_REPORT_LISTS): a bounded wait; what is left is
+  // counted lost and named by drainListingReport itself.
+  await drainListingReport();
 
   try {
     console.log('[PAGE-SCRAPER] Closing browser pool...');

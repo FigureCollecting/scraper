@@ -9,8 +9,12 @@
  *
  * RETRY (the contract's rules for this RPC):
  *   - UNAVAILABLE, DEADLINE_EXCEEDED: 8 tries, backoff 1, 2, 4 ... 64 s (about 4 minutes with the per-call deadline),
- *     which covers an ingest-server restart; then the page is `lost` (its sweep stays incomplete: the safe side);
- *   - INTERNAL: one delayed retry;
+ *     which covers an ingest-server that is down or restarting; then the page is `lost` (its sweep stays
+ *     incomplete: the safe side);
+ *   - ABORTED (connect-node's code for a connection dropped during the call, as when the ingest-server restarts
+ *     under it) and INTERNAL: one delayed retry. The page may have landed before the drop; the retry then acks
+ *     `unchanged`. If the retry finds the new process not yet listening (UNAVAILABLE), the 8-try rule takes over;
+ *     the try count is shared across codes;
  *   - INVALID_ARGUMENT: never retried, logged once per site per hour;
  *   - UNIMPLEMENTED: the reporter turns itself off for the process and says so once;
  *   - anything else: not retried, `lost`.
@@ -29,7 +33,7 @@ import { traceContextInterceptor } from './ingestEmitter.js';
 export const LISTING_RETRY = {
   /** Tries (first call included) for UNAVAILABLE and DEADLINE_EXCEEDED. */
   transientTries: 8,
-  /** Tries for INTERNAL. */
+  /** Tries for INTERNAL and ABORTED. */
   internalTries: 2,
   /** The first backoff; each later one doubles it. */
   baseDelayMs: 1_000,
@@ -113,7 +117,8 @@ export class ListingReporter {
           return { result: 'invalid', tries, code };
         }
         const transient = code === Code.Unavailable || code === Code.DeadlineExceeded;
-        const limit = transient ? LISTING_RETRY.transientTries : code === Code.Internal ? LISTING_RETRY.internalTries : 1;
+        const once = code === Code.Internal || code === Code.Aborted;
+        const limit = transient ? LISTING_RETRY.transientTries : once ? LISTING_RETRY.internalTries : 1;
         if (tries >= limit) {
           this.warn(`[LIST-REPORT] WARN ${label} lost after ${tries} tries: ${Code[code]} ${sanitizeForLog(rawMessage)}`);
           return { result: 'lost', tries, code };

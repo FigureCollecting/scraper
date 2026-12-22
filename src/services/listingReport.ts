@@ -123,8 +123,11 @@ export interface ListingReportView {
   retried: number;
   /** Pages never taken by the spine: given up on after their retries, or never sent for their size. */
   lost: number;
-  /** `lost` by reason: `spine` (the RPC failed), `messageTooLarge` (over MAX_LISTING_MESSAGE_BYTES, not sent). */
-  lostBy: { spine: number; messageTooLarge: number };
+  /**
+   * `lost` by reason: `spine` (the RPC failed, or answered UNIMPLEMENTED), `messageTooLarge` (over
+   * MAX_LISTING_MESSAGE_BYTES, not sent), `shutdown` (still in flight when the drain at shutdown ran out).
+   */
+  lostBy: { spine: number; messageTooLarge: number; shutdown: number };
   /** Pages the spine refused as INVALID_ARGUMENT. */
   invalid: number;
   /** Acks that broke written + unchanged + superseded == items. */
@@ -258,7 +261,7 @@ export class ListingReport {
     skipped: zeros(SKIP_REASONS),
     retried: 0,
     lost: 0,
-    lostBy: { spine: 0, messageTooLarge: 0 },
+    lostBy: { spine: 0, messageTooLarge: 0, shutdown: 0 },
     invalid: 0,
     spineFault: 0,
   };
@@ -391,11 +394,10 @@ export class ListingReport {
       this.log(`[LIST-REPORT] sent ${line}: written=${out.ack.written} unchanged=${out.ack.unchanged} superseded=${out.ack.superseded}`);
     } else if (out.result === 'invalid') {
       this.stats.invalid += 1;
-    } else if (out.result === 'lost') {
+    } else {
+      // `lost`, or `disabled`: the spine answered UNIMPLEMENTED to this page, which was sent and not taken.
       this.stats.lost += 1;
       this.stats.lostBy.spine += 1;
-    } else {
-      this.skip('disabled');
     }
   }
 
@@ -411,9 +413,29 @@ export class ListingReport {
     this.droppedSinceLine = 0;
   }
 
-  /** Resolves when every page taken so far is settled (tests, and a clean shutdown). */
+  /** Resolves when every page taken so far is settled (tests; a shutdown uses drain, which is bounded). */
   async settled(): Promise<void> {
     while (this.pending.size > 0) await Promise.all([...this.pending]);
+  }
+
+  /**
+   * A clean shutdown: wait up to `timeoutMs` for the pages in flight. A page still in flight then (a spine that is
+   * down retries for minutes) is counted lost (`shutdown`) and named in one WARN line; its sweep stays incomplete.
+   */
+  async drain(timeoutMs: number): Promise<{ drained: boolean; abandoned: number }> {
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), timeoutMs);
+      timer.unref();
+    });
+    const late = await Promise.race([this.settled().then(() => false), timedOut]);
+    clearTimeout(timer);
+    if (!late) return { drained: true, abandoned: 0 };
+    const abandoned = this.busyStores.size;
+    this.stats.lost += abandoned;
+    this.stats.lostBy.shutdown += abandoned;
+    this.warn(`[LIST-REPORT] WARN ${abandoned} list page(s) still in flight at shutdown abandoned (lost) after ${timeoutMs} ms`);
+    return { drained: false, abandoned };
   }
 
   view(): ListingReportView {
@@ -462,7 +484,7 @@ const OFF_VIEW = (): ListingReportView => ({
   skipped: zeros(SKIP_REASONS),
   retried: 0,
   lost: 0,
-  lostBy: { spine: 0, messageTooLarge: 0 },
+  lostBy: { spine: 0, messageTooLarge: 0, shutdown: 0 },
   invalid: 0,
   spineFault: 0,
 });
@@ -493,6 +515,14 @@ export function getListingReport(env: NodeJS.ProcessEnv = process.env): ListingR
 /** Test seam: replace (or with `null`, forget) the process instance. */
 export function setListingReport(report: ListingReport | null): void {
   shared = report ?? undefined;
+}
+
+/** How long a clean shutdown waits for the list pages in flight. */
+export const LIST_REPORT_DRAIN_MS = 5_000;
+
+/** The shutdown drain of the process instance; nothing to wait for when off. Never builds one. */
+export async function drainListingReport(timeoutMs: number = LIST_REPORT_DRAIN_MS): Promise<{ drained: boolean; abandoned: number }> {
+  return shared ? shared.drain(timeoutMs) : { drained: true, abandoned: 0 };
 }
 
 /** /health/detailed `listingReport`: the process instance's counters, or the off view. Never builds one. */

@@ -87,6 +87,30 @@ describe('L7: UNAVAILABLE and DEADLINE_EXCEEDED are retried for about 4 minutes 
   });
 });
 
+describe('S1: ABORTED (connect-node\'s code for a connection dropped during the call) gets one retry, the SAME message', () => {
+  // Plain node maps ECONNRESET / "socket hang up" to ABORTED (review U6-CHAL S1, transport.log); jest's realm reads the
+  // same drop as INTERNAL, so the code is scripted here. The spine is idempotent on (site, page, sweep_id, read_at):
+  // a page that landed before the drop acks `unchanged` on the retry.
+  it('a drop then an answer: acked on the retry, after one 1 s delay, the same object', async () => {
+    const s = scripted([Code.Aborted, ack(0, 2)]);
+    expect(await make(s.client).send(page())).toEqual({ result: 'acked', tries: 2, ack: expect.objectContaining({ unchanged: 2 }), conserved: true });
+    expect(delays).toEqual([1000]);
+    expect(s.calls[1]).toBe(s.calls[0]);
+  });
+
+  it('a drop twice: lost after 2 tries', async () => {
+    const s = scripted([Code.Aborted]);
+    expect(await make(s.client).send(page())).toEqual({ result: 'lost', tries: 2, code: Code.Aborted });
+    expect(warnings).toEqual([expect.stringContaining('lost after 2 tries: Aborted')]);
+  });
+
+  it('an ingest-server restart: the call in flight drops, the new process refuses for a while, then lands', async () => {
+    const s = scripted([Code.Aborted, Code.Unavailable, Code.Unavailable, ack(2)]);
+    expect(await make(s.client).send(page())).toMatchObject({ result: 'acked', tries: 4 });
+    expect(delays).toEqual([1000, 2000, 4000]);
+  });
+});
+
 describe('L7: the other codes', () => {
   it('INVALID_ARGUMENT: one call, never retried, logged once per site per hour', async () => {
     let t = Date.parse('2026-12-22T11:00:00.000Z');

@@ -75,8 +75,8 @@
  *     scanFallbacks60m, retryPicks60m}]}` (the queue's POOL-SELECT dispatch per host, QB-U19: which
  *     hosts SCRAPE_POOL_SELECT pools, and the trailing hour of their picks; zeros when off), and
  *     `listingReport: {enabled, stores, disabled, inFlight, sent, outcomes, unreadable, acked, skipped, retried,
- *     lost, invalid, spineFault}` (SCRAPE_CATALOG_REPORT_LISTS, U6: the list pages sent to the spine and why the
- *     rest were not; `enabled: false` with zeros when off).
+ *     lost, lostBy: {spine, messageTooLarge, shutdown}, invalid, spineFault}` (SCRAPE_CATALOG_REPORT_LISTS, U6: the
+ *     list pages sent to the spine and why the rest were not; `enabled: false` with zeros when off).
  *     A browser-pool-health failure still degrades to 500, now carrying { status:'degraded',
  *     challengeCooldowns, cfCookies, error } — both lists survive (neither lister can throw).
  */
