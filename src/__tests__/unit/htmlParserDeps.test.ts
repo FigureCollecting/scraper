@@ -60,6 +60,44 @@ describe('HTML parser dependencies (parse5, css-what)', () => {
     });
   });
 
+  // domutils 3.2.2 has six advisories (GHSA-42h4-gpjh-8xhf and GHSA-67qx-9g9r-35qr High) and no fixed 3.x; cheerio 1.2.0
+  // does not run on 4.x, so package.json overrides it with a build of 3.2.2 that carries the fixes. Drop the override once
+  // cheerio depends on domutils 4.
+  describe('domutils: every copy is the fixed build of 3.2.2', () => {
+    const FIXED = { name: '@figurecollecting/domutils', version: '3.2.3' };
+    const read = (...p: string[]) => JSON.parse(readFileSync(join(ROOT, ...p), 'utf8'));
+
+    it('in the lockfile, in node_modules and in the overrides', () => {
+      const packages = read('package-lock.json').packages as Record<string, { name?: string; version?: string }>;
+      const copies = Object.entries(packages).filter(([k]) => k.endsWith('node_modules/domutils'));
+      expect(copies.map(([k, v]) => [k, v.name, v.version])).toEqual([['node_modules/domutils', FIXED.name, FIXED.version]]);
+      expect(read('node_modules', 'domutils', 'package.json')).toMatchObject(FIXED);
+      expect(read('package.json').overrides.domutils).toBe(`npm:${FIXED.name}@${FIXED.version}`);
+    });
+
+    it('.find() on many nodes below deep ancestors takes steps in proportion to the page, not to its square', () => {
+      const steps = [40, 80, 160].map((n) => {
+        const $ = load('<b>'.repeat(n) + '<i><span></span></i>'.repeat(n), { xml: true });
+        let reads = 0;
+        $('*').each((_i, el) => {
+          const { parent } = el;
+          Object.defineProperty(el, 'parent', { get: () => (reads++, parent) });
+        });
+        const context = $('i');
+        reads = 0;
+        expect(context.find('span')).toHaveLength(n);
+        return reads;
+      });
+      expect(steps[0]).toBeGreaterThan(0);
+      expect(steps[1] / steps[0]).toBeLessThan(2.5);
+      expect(steps[2] / steps[1]).toBeLessThan(2.5);
+    });
+
+    it('.text() of a page nested 20000 deep does not overflow the stack', () => {
+      expect(load(`${'<b>'.repeat(20000)}x`, { xml: true }).root().text()).toBe('x');
+    });
+  });
+
   describe('the cheerio tree is unchanged', () => {
     const $ = load(`<!doctype html><html><head><title>T &amp; t</title><meta property="og:image" content="https://x.example/a.jpg"></head><body>
 <h1><span itemprop="name">フィギュア 😀 &lt;1/7&gt;&nbsp;Scale</span></h1>
