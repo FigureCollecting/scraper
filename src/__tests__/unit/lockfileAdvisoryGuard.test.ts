@@ -13,6 +13,8 @@ import path from 'path';
  * - GHSA-jqcg-44mw-7w3h (CVE-2026-90711, CRITICAL): proxy-addr >= 1.1.0 < 2.0.8 trusts a spoofed
  *   IPv4-mapped IPv6 address. express pulls it in; the scraper never sets 'trust proxy', so it is not
  *   reachable here, but the gates fail on it, so the lockfile pins the fixed 2.0.8.
+ * - GHSA-6746-99mh-37fc (CVE-2026-139876, HIGH): axios >= 1.7.6 < 1.21.0 can throw an uncaught exception
+ *   in its fetch signal cleanup. fc-shared pulls it in with ^1.20.0, so the lockfile alone picks the fix.
  */
 type LockEntry = { name?: string; version: string; dev?: boolean };
 type Lockfile = { packages: Record<string, LockEntry> };
@@ -39,6 +41,11 @@ const ADVISORIES: Advisory[] = [
     name: 'proxy-addr',
     affects: (version) => compareVersions(version, '1.1.0') >= 0 && compareVersions(version, '2.0.8') < 0,
   },
+  {
+    id: 'GHSA-6746-99mh-37fc',
+    name: 'axios',
+    affects: (version) => compareVersions(version, '1.7.6') >= 0 && compareVersions(version, '1.21.0') < 0,
+  },
 ];
 
 // Every installed copy of a package: top level, nested under another package or a workspace, and
@@ -56,7 +63,7 @@ function affectedCopies(lock: Lockfile, advisory: Advisory, omitDev: boolean): s
     .map(([location, entry]) => `${location}@${entry.version}`);
 }
 
-const [braces, proxyAddr] = ADVISORIES;
+const [braces, proxyAddr, axios] = ADVISORIES;
 
 describe('lockfile advisory guard', () => {
   const repoRoot = path.resolve(__dirname, '../../..');
@@ -76,6 +83,11 @@ describe('lockfile advisory guard', () => {
       expect(['1.0.10', '1.1.0-rc.1', '2.0.8', '2.0.10', '2.1.0', '3.0.0'].map(proxyAddr.affects)).toEqual([
         false, false, false, false, false, false,
       ]);
+    });
+
+    it('reads the axios range as >= 1.7.6 < 1.21.0', () => {
+      expect(['1.7.6', '1.7.10', '1.20.0', '1.21.0-rc.1'].map(axios.affects)).toEqual([true, true, true, true]);
+      expect(['0.30.0', '1.7.5', '1.21.0', '1.23.0'].map(axios.affects)).toEqual([false, false, false, false]);
     });
 
     const fixture: Lockfile = {
@@ -117,6 +129,10 @@ describe('lockfile advisory guard', () => {
 
   it('still finds the proxy-addr that express pulls in, so its checks are not vacuous', () => {
     expect(lockedCopies(lock, proxyAddr.name)).not.toHaveLength(0);
+  });
+
+  it('still finds the axios that fc-shared pulls in, so its checks are not vacuous', () => {
+    expect(lockedCopies(lock, axios.name)).not.toHaveLength(0);
   });
 
   it('declares no patch-package and runs no postinstall that needs it', () => {
