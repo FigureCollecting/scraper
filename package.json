@@ -68,7 +68,7 @@
     "undici": "^7.30.0",
     "protobufjs": "^7.6.6",
     "ws": "^8.23.2",
-    "@grpc/grpc-js": "^1.14.5",
+    "@grpc/grpc-js": "^1.14.7",
     "path-to-regexp": "^8.4.0",
     "typescript": {
       "glob": "^10.5.0"
